@@ -1,0 +1,36 @@
+# Binaries, checkpoints, and datasets
+*.pt
+*.pth
+*.bin
+*.u8
+*.u16
+*.u32
+*.u64
+*.f32
+*.f16
+*.brp
+*.brt
+*.exe
+*.obj
+*.o
+*.so
+*.dll
+*.dylib
+*.log
+
+# Large local data & run outputs
+data/
+runs/
+showdown/
+*.txt
+!requirements.txt
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store

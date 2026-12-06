@@ -1,0 +1,1 @@
+"""KinToken model package."""
