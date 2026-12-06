@@ -211,22 +211,31 @@ class WardMoEFFN(nn.Module):
                 self.expert_bias.sub_(self.expert_bias.mean())
                 self.expert_bias.clamp_(-3.0, 3.0)
 
-        # Clean dense per-expert GEMM dispatch (zero padding waste!)
-        h_flat = h.reshape(-1, D)                # [N, D]
-        idx_flat = top_idx.reshape(-1, self.top_k)  # [N, K]
-        w_flat = top_w.reshape(-1, self.top_k)      # [N, K]
-        out_moe = torch.zeros_like(h_flat)
+        # Fast sort-based per-expert GEMM dispatch:
+        # 1 contiguous gather + 1 bincount sync per layer (vs E blocking .nonzero() GPU syncs!)
+        h_flat = h.reshape(-1, D)                    # [N, D]
+        flat_idx = top_idx.reshape(-1)               # [N*K]
+        flat_w = top_w.reshape(-1)                   # [N*K]
+        perm = torch.argsort(flat_idx)               # [N*K]
+        counts = torch.bincount(flat_idx, minlength=self.n_experts)
+        tok_order = torch.div(perm, self.top_k, rounding_mode="floor")
+        x_sorted = h_flat[tok_order]                 # [N*K, D]
+        w_sorted = flat_w[perm].unsqueeze(-1)        # [N*K, 1]
+        y_sorted = torch.empty_like(x_sorted)
 
         w13 = self.exp_w13.to(dt)
         w2 = self.exp_w2.to(dt)
-        for ei in range(self.n_experts):
-            tok_pos, slot_pos = (idx_flat == ei).nonzero(as_tuple=True)
-            if tok_pos.numel() == 0:
+        off = 0
+        for ei, c_i in enumerate(counts.tolist()):
+            if c_i == 0:
                 continue
-            x_e = h_flat[tok_pos]  # [n_e, D]
+            x_e = x_sorted[off:off + c_i]
             u_e, g_e = F.linear(x_e, w13[ei]).chunk(2, dim=-1)
             y_e = F.linear(F.silu(u_e) * g_e, w2[ei])
-            w_e = w_flat[tok_pos, slot_pos].unsqueeze(-1)
-            out_moe.index_add_(0, tok_pos, (y_e * w_e).to(out_moe.dtype))
+            y_sorted[off:off + c_i] = y_e * w_sorted[off:off + c_i]
+            off += c_i
+
+        out_moe = torch.zeros_like(h_flat)
+        out_moe.index_add_(0, tok_order, y_sorted.to(out_moe.dtype))
 
         return out_sh + out_moe.view(B, S, D)

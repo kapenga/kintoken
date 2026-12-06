@@ -164,7 +164,7 @@ class WardEngramLayerGate(nn.Module):
         self.conv_norm = RMSNorm(d_model)
         self.out_gate = nn.Parameter(torch.full((d_model,), float(init_gate)))
 
-    def forward(self, h: torch.Tensor, e_ngram: torch.Tensor, doc_ids: torch.Tensor = None) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, e_ngram: torch.Tensor, doc_ids: torch.Tensor = None, doc_masks=None) -> torch.Tensor:
         dt = h.dtype
         e = e_ngram.to(dt)
         q = self.norm_q(h).float()
@@ -176,14 +176,14 @@ class WardEngramLayerGate(nn.Module):
         B, S, D = v.shape
         w = self.dw_w.to(dt)
         out = v * w[0]
-        for k_lag in (1, 2, 3):
+        for idx_m, k_lag in enumerate((1, 2, 3)):
             if S > k_lag:
-                v_lag = torch.zeros_like(v)
-                if doc_ids is None:
-                    v_lag[:, k_lag:] = v[:, :-k_lag]
-                else:
-                    same = (doc_ids[:, k_lag:] == doc_ids[:, :-k_lag]).unsqueeze(-1)
-                    v_lag[:, k_lag:] = torch.where(same, v[:, :-k_lag], torch.zeros_like(v[:, :-k_lag]))
+                v_lag = F.pad(v[:, :-k_lag], (0, 0, k_lag, 0))
+                if doc_masks is not None and doc_masks[idx_m] is not None:
+                    v_lag = v_lag * doc_masks[idx_m]
+                elif doc_ids is not None:
+                    same = (doc_ids[:, k_lag:] == doc_ids[:, :-k_lag]).unsqueeze(-1).to(dt)
+                    v_lag = F.pad(v[:, :-k_lag] * same, (0, 0, k_lag, 0))
                 out = out + v_lag * w[k_lag]
 
         return h + self.out_gate.to(dt) * F.silu(self.conv_norm(out))
