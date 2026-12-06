@@ -174,3 +174,44 @@ Do **not** block v1.0 launch on these; target them cleanly in **v2.0**:
 3. **Stack-Native Super-Cluster (`S = 2,048`) Multi-Token Prediction (`t+2, t+3`)** (`~ -0.008 to -0.015 bpb`): `16×` cheaper than 32K MTP, zero inference overhead, uniquely enabled by our spherical Ward hierarchy.
 4. **Ortho-Aware `Ward-Engram v2` + Strictly-Causal In-Doc Concept/Leaf Pointer Copy Head** (`~ -0.010 to -0.020 bpb`): Feed `prev_mode` into Engram and capture Suffix-Array-like exact in-document entity repetition natively inside the neural net.
 5. **Tied `64-D` Canonical Token Identity (`emb_tok_low` ↔ `leaf_out_u`)** (`~ -0.008 to -0.012 bpb`): Widens the `24-D` input straw for the `~105K` multi-leaf canonical words.
+
+---
+
+## 9. Evening Update (2026-12-06, 17:30–20:35 CET) — `KinToken` Git Repo, `v2-arch`, Grouping Forensics & `64 GB` 8K-Anchor Geometry
+
+### A. Official Public Repository Created & Pushed
+- **Repo:** `https://github.com/kapenga/kintoken` (local path: `C:\Code\Multi\kintoken`, author `Wybren Kapenga <wybren@kapenga.com>`, SSH key `id_ed25519` ACL fixed & verified).
+- **Branches:** `main` (frozen v1.0 code + public README) and `v2-arch` (all verified v2 architecture, speed, and `64 GB` geometry upgrades).
+
+### B. Run 3 (`32K BPE` Control) Final Result & Run 4 (`3.00 GB`) Live Progress
+- **Run 3 (`bpe32k_k6_moe_control_375m`, DONE):** `150M = 1.46741 → 300M = 1.32950 →` **`375M = 1.30897 bpb`** (`91.32 min`, `3,812` steps, `fw=1.27262, ita=1.35884, tur=1.31736, fas=0.89074, cmn=1.73129`).
+  - **`KinToken` v1.0 (`1.29616 bpb`, `79.59 min`, `3,071` steps)** beat `32K BPE` by **`-0.01281 bpb`** while using **`19.4%` fewer FLOPs** and running **`12.8%` faster**.
+  - Crucially proved Option B (`OrthoFactor`) was decisive: without it, modernized `32K BPE` (`1.30897`) beat both `cw128k` (`1.34539`) and `BreSent-128K` (`1.31369`).
+- **Run 4 (`orthofactor128k_k6_moe_3gb`, RUNNING on Ubuntu via `nohup`, PID `11856`):**
+  - `375 MB` (`step 3,071`, peak LR `1.94e-3`): **`1.33832 bpb`** (`1.26755 + 0.05929 + 0.01147`)
+  - `750 MB` (`step 6,142`, peak LR `1.75e-3`): **`1.26938 bpb`** (`1.20630 + 0.05251 + 0.01057` | `fw=1.21999, ita=1.30515, tur=1.28557, fas=0.86322, cmn=1.70826`, `16.1k tok/s`, `12.94 GB` VRAM, ~`8h` remaining).
+
+### C. `v2-arch` Model Upgrades & Compute Cleanups Implemented & CPU-Verified (`e989471`)
+All behind opt-in CLI flags in [ward_cluster_lm.py](file:///C:/Code/Multi/kintoken/model/ward_cluster_lm.py), [ward_moe.py](file:///C:/Code/Multi/kintoken/model/ward_moe.py), [ward_engram.py](file:///C:/Code/Multi/kintoken/model/ward_engram.py), verified in [test_v2_cpu.py](file:///C:/Code/Multi/kintoken/tests/test_v2_cpu.py):
+1. **Compute cleanups (`-15.7%` CPU iter: `2080.6 → 1753.0 ms/iter`, even larger GPU sync savings):**
+   - Sort-based MoE dispatch (`argsort + bincount`: `1` sync/layer vs `E` blocking `.nonzero()` syncs = `8×–16×` fewer GPU stalls).
+   - `--fast-ortho-head` (eliminates redundant second `_compute_leaf_keys` + `torch.unique` sync in `ortho` head).
+   - `--drop-wsum` (removes obsolete binary-tree `tok_w_sum`, `-31%` MLP FLOPs on input detail & leaf keys).
+   - `--fused-engram` (1 contiguous lookup table vs `28–32` launches) + shared precomputed `doc_masks`.
+2. **Architectural upgrades (all verified `< 1.91e-6` CPU `fp32` zero-leak & `p_err <= 8.3e-7`):**
+   - `--untie-concept-head`: gradient audit proved `lm_head_c` grad norm (`2.62`) is **`6.2×` louder** than `emb_concept` (`0.42`) — directly explaining why tied `emb_concept` narrowed the gap vs `32K BPE` with scale!
+   - `--tie-tok-id` (`--tok-in-rank 64 --leaf-rank 64`), exact iso-FLOP `--moe-experts 16 --moe-topk 4` (`h_sh=768, h_exp=256 → h_act=1792`), `--super-mtp 2` (`S = 2,048`, `inter_doc = 7.45e-7`, `0` inference cost), and `--engram-ortho`.
+
+### D. Token Grouping Forensics & `64.0 GB` 8K-Anchor Asymmetric Geometry (`c892507`, `6619495`)
+- **4 Weaknesses Found in v1.0 Grouping:** (1) `804 / 10,000` Top-10K tokens hijacked by rare `< 200`-freq parasites (`41.5%` had `freq < 100`), (2) Chinese `HAN` got half Latin's singletons (`6.4%` vs `11.2%`), (3) whole words/subwords/raw bytes mixed (`['R','oad','ichard']`), (4) Persian Arabic-`ي` vs Persian-`ی` encoding ghetto (`K=29` unrelated nouns).
+- **Key `KinToken` Principle:** Unlike BPE, embedding-grouped tokenization requires a **statistical minimum-count floor (`freq >= 150–200`)** so every grouped token has a reliable distributional vector.
+- **Built 32-thread `64.0 GB` Streaming Co-Occurrence Engine (`geometry/build_cooc_64gb.cpp`):**
+  - Streamed all **`64.0 GB`** (`12.89B` tokens, `317.9M` exact `(row, col)` pairs in `20.5m` at `2.69 GB` RAM) from strictly dev-disjoint `D:\corpus\toksuite\learning-64gb-v1\languages\*\train\text.txt` (`K_ANC = 8,192`, `N_COLS = 32,768`, `350` offline Persian `ي/ك` folded anchors).
+  - **Tokens with `freq < 200` plunged `30×`** (`13,189 → 438` = **`99.67%`** of `V=131K` reliable!).
+  - **Asymmetric left-weighted SVD (`L1=1.20, R1=0.75, L2=0.60, R2=0.35`) + exact AVX2 Ward + 6-class `v2-cut` (`concept_cut_32k_k32_64gb.pt`):**
+    - `0 / 10,000` parasites (was `804`), `0` cross-script clusters & super-clusters (was `114` / `93`), `80.33%` 0-bit singletons (was `77.21%`), `HAN` singletons `6.4% → 10.0%` (`O0 det 0.02632 → 0.02275`), **total O0 det BPB = `0.08902` all-time record** (was `0.09090`), **median cos = `0.9704`** (was `0.9645`), `<0.90` clusters cut **`2.6×`** (`1,623 → 614`), **single worst significant cluster cos = `0.899`** (was `0.818`)!
+
+### E. Next Public Benchmark Plan
+- After Run 4 (`3.00 GB` v1.0) completes tomorrow morning:
+  1. Benchmark **`KinToken v2`** (`v2-arch` + `concept_cut_32k_k32_64gb.pt` + `node_v2_extras_64gb.pt`) at `375 MB` vs v1.0 (`1.29616`) and `32K BPE` (`1.30897`).
+  2. For public apples-to-apples reproducibility, download reference public tokenizers from **TokSuite** (e.g. **Mistral, Llama-3, Qwen**) and evaluate them head-to-head against `KinToken` on the same public `3.00 GB` `toksuite_pretraining_data` split.
