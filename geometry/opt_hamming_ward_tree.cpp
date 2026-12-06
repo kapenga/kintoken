@@ -1313,15 +1313,17 @@ int main(int argc, char** argv) {
     int    do_gray   = (argc >= 8) ? std::stoi(argv[7]) : 1;
     std::string out_tag = (argc >= 9) ? argv[8] : "bre16g_minham_ib_bwd";
     uint32_t n_core  = (argc >= 10) ? (uint32_t)std::stoul(argv[9]) : 65536u;
+    std::string emb_file = (argc >= 11) ? argv[10] : "emb_bwd128_3gb.f32";
 
     auto t_start = std::chrono::steady_clock::now();
     std::cout << "=== MIN-HAMMING + CAUSAL-EMBEDDING WARD OPTIMIZER ===\n"
               << "dir=" << dir << " sa_budget=" << sa_total_sec << "s rounds=" << n_rounds
               << " chains=" << n_chains << " lam_rate=" << lam_rate << " alpha_ham=" << alpha_ham
-              << " do_gray=" << do_gray << " out=" << out_tag << " n_core=" << n_core << "\n" << std::flush;
+              << " do_gray=" << do_gray << " out=" << out_tag << " n_core=" << n_core
+              << " emb=" << emb_file << "\n" << std::flush;
 
     auto tr_freq  = load_vec<uint64_t>(dir + "/train3gb_freq.u64");
-    auto E_leaf   = load_vec<float>(dir + "/emb_bwd128_3gb.f32");
+    auto E_leaf   = load_vec<float>(dir + "/" + emb_file);
     auto dev_syms = load_vec<uint32_t>(dir + "/dev_sym_id.u32");
     auto dev_doff = load_vec<uint64_t>(dir + "/dev_doc_sym_offs.u64");
     auto dev_sb   = load_vec<uint8_t>(dir + "/dev_sym_bytes.u8");
@@ -1338,6 +1340,11 @@ int main(int argc, char** argv) {
     // Stage A: Initial RD-Ward Tree (N_CORE + exact tail grafting!)
     uint32_t n_core_eff = std::min<uint32_t>(n_core, V);
     WardTree T = build_initial_rdward_tree(V, p_leaf, E_leaf, n_core_eff, 0.04);
+    if (n_rounds <= 0) {
+        T.save_wrdt(dir + "/" + out_tag + ".bin");
+        std::cout << "[WARD-ONLY-DONE] Saved " << dir << "/" << out_tag << ".bin\n" << std::flush;
+        return 0;
+    }
     T.save_wrdt(dir + "/bre16g_init_rdward.bin");
 
     // Stage B: Exact 24-NN Causal-Embedding Graph over top N_CORE symbols!

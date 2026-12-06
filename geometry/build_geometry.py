@@ -488,22 +488,27 @@ def build_v2_concept_cut(
     n_sing_target: int = 14500,
     min_reliable_freq: float = 150.0,
     han_sing_boost: float = 1.45,
+    emb_name: str = "emb_bwd128_3gb.f32",
+    ward_bin_name: str = "embfirst_minham.bin",
+    rel_freq_name: str = "train3gb_freq.u64",
     out_name: str = "concept_cut_32k_k32_v2.pt",
+    extras_out_name: str = "",
 ):
     """KinToken v2 Clean Grouping (Entropy-Optimal + Zero-Parasite + Type-Pure + Reliable-Centroid!):
     1. Pure frequency-ranked (with HAN script balance) singleton protection: ZERO Top-10K tokens trapped by parasites!
     2. Entropy-adaptive Ward-tree cut strictly within each of the 6 structural classes (medium-freq -> K=2..3,
        rare tail -> K=10..20) -> STRICTLY LOWER O0 detail BPB than v1.0!
-    3. Reliable-centroid (freq >= min_reliable_freq) Spherical K-Means strictly within each structural class
+    3. Reliable-centroid (rel_freq >= min_reliable_freq) Spherical K-Means strictly within each structural class
        (0 cross-script clusters, 0 whole-word/subword/raw-byte leaks, rare noisy tokens never hijack centroids!).
     4. Script-pure S=2,048 Super-Clusters (0% cross-script).
     """
     t0 = time.time()
     _, _, _, raw_bytes = load_brt_bytes_u32(d / "vocab.brt")
     V = len(raw_bytes)
-    emb = np.fromfile(d / "emb_bwd128_3gb.f32", dtype=np.float32).reshape(V, 128).astype(np.float32)
+    emb = np.fromfile(d / emb_name, dtype=np.float32).reshape(V, 128).astype(np.float32)
     emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-8)
     freq = np.fromfile(d / "train3gb_freq.u64", dtype=np.uint64).astype(np.float64)
+    rel_freq = np.fromfile(d / rel_freq_name, dtype=np.uint64).astype(np.float64)
     tcls = np.array([_tok_struct_class(b) for b in raw_bytes], dtype=np.int32)
 
     # 1. Frequency-ranked singleton lock (with HAN script balance so Chinese gets fair concept slots!)
@@ -513,7 +518,7 @@ def build_v2_concept_cut(
     is_sing_tok[top10k] = True
     # Fill remaining (n_sing_target - 10000) singletons with HAN-balanced frequency ranking
     sing_score = freq * np.where(tcls == 2, han_sing_boost, 1.0)
-    rem_cand = np.where((~is_sing_tok) & (freq >= min_reliable_freq))[0]
+    rem_cand = np.where((~is_sing_tok) & (rel_freq >= min_reliable_freq))[0]
     rem_cand = rem_cand[np.argsort(-sing_score[rem_cand])]
     n_extra = max(0, int(n_sing_target) - int(is_sing_tok.sum()))
     is_sing_tok[rem_cand[:n_extra]] = True
@@ -524,7 +529,7 @@ def build_v2_concept_cut(
     # 2. Build entropy-adaptive Ward-tree hierarchy restricted to non-singleton tokens of each structural class!
     # We project the global Ward tree onto each class's remaining tokens (O(V) linear pass!) so every split
     # preserves exact Ward semantic hierarchy AND exact entropy-gain scoring!
-    _, N_INT, _, lch, rch = load_wrdt0001(d / "embfirst_minham.bin")
+    _, N_INT, _, lch, rch = load_wrdt0001(d / ward_bin_name)
     C_mul = C_tgt - n_sing
     rem_by_cls = {g: np.where((~is_sing_tok) & (tcls == g))[0] for g in range(6)}
 
@@ -688,7 +693,8 @@ def build_v2_concept_cut(
         # Lock any singleton created inside class g (sizes==1) so parasites never re-attach!
         E_g = emb[ids]
         f_g = freq[ids]
-        w_rel = np.where(f_g >= min_reliable_freq, np.power(np.maximum(f_g, 1.0), 0.35), 0.05).astype(np.float32)
+        rf_g = rel_freq[ids]
+        w_rel = np.where(rf_g >= min_reliable_freq, np.power(np.maximum(rf_g, 1.0), 0.35), 0.05).astype(np.float32)
         orig_sz = np.bincount(loc_assign, minlength=k_obs)
         locked_loc = (orig_sz == 1)
         mul_loc_idx = np.where(~locked_loc)[0]
@@ -834,13 +840,77 @@ def build_v2_concept_cut(
         "leaf_log_prior": torch.from_numpy(leaf_log_prior),
         "leaf_to_super": l2s_full,
     }, out_path)
+    if extras_out_name:
+        leaf_o8 = compute_leaf_ortho8(raw_bytes)
+        torch.save({
+            "tok_emb128": torch.from_numpy(emb.astype(np.float16)),
+            "leaf_ortho8": torch.from_numpy(leaf_o8.astype(np.float16)),
+            "leaf_train_cnt": torch.from_numpy(freq.astype(np.float32)),
+        }, d / extras_out_name)
+        print(f"[EXTRAS SAVED] {d / extras_out_name}", flush=True)
     print(f"[V2-CUT SAVED] {out_path} | C={C_obs:,} maxK={max_k_obs} S={s_off:,} in {time.time()-t0:.1f}s!", flush=True)
+
+
+def build_embeddings_64gb_cpu(d: Path, prefix: str = "cooc64g", out_emb: str = "emb_bwd128_64gb.f32"):
+    """Asymmetric Left-Weighted 8,192-Anchor (32,768-col) Shifted-PPMI 128-D SVD on 64 GB disjoint TokSuite!"""
+    t0 = time.time()
+    _, _, _, raw_bytes = load_brt_bytes_u32(d / "vocab.brt")
+    V = len(raw_bytes)
+    indptr = np.fromfile(d / f"{prefix}_indptr.u64", dtype=np.uint64)
+    cols = np.fromfile(d / f"{prefix}_col.u16", dtype=np.uint16)
+    vals = np.fromfile(d / f"{prefix}_val.u32", dtype=np.uint32).astype(np.float64)
+    col_tot = np.fromfile(d / f"{prefix}_col_tot.u64", dtype=np.uint64).astype(np.float64)
+    N_COLS = len(col_tot)
+    K_ANC = N_COLS // 4
+    assert N_COLS == 4 * K_ANC
+
+    # Block layout in build_cooc_64gb.cpp: 0=R1, 1=L1, 2=R2, 3=L2
+    # Asymmetric left-weighted context (L1=1.20, R1=0.75, L2=0.60, R2=0.35) breaks prefix/suffix collisions!
+    blk_w = np.array([0.75, 1.20, 0.35, 0.60], dtype=np.float64)
+    blk_tot = np.maximum(np.array([col_tot[b * K_ANC:(b + 1) * K_ANC].sum() for b in range(4)]), 1.0)
+    rows = np.repeat(np.arange(V, dtype=np.int32), np.diff(indptr).astype(np.int64))
+    blks = (cols // K_ANC).astype(np.int32)
+    row_tot_blk = np.zeros((V, 4), dtype=np.float64)
+    np.add.at(row_tot_blk, (rows, blks), vals)
+    row_tot_blk = np.maximum(row_tot_blk, 1.0)
+
+    denom = row_tot_blk[rows, blks] * np.maximum(col_tot[cols], 1.0)
+    pmi = np.log(np.maximum(vals * blk_tot[blks] / denom, 1e-12)) - math.log(5.0)
+    sppmi = np.maximum(pmi, 0.0) * blk_w[blks]
+    keep = sppmi > 0.0
+    mat = sp.csr_matrix(
+        (sppmi[keep].astype(np.float32), (rows[keep], cols[keep].astype(np.int32))),
+        shape=(V, N_COLS), dtype=np.float32,
+    )
+    print(f"[SVD-64GB] Asymmetric 8K-Anchor Shifted-PPMI CSR: shape={mat.shape} nnz={mat.nnz:,} ({time.time()-t0:.1f}s)", flush=True)
+
+    svd = TruncatedSVD(n_components=128, n_iter=7, random_state=42)
+    emb = svd.fit_transform(mat).astype(np.float64)
+    sv = np.maximum(svd.singular_values_, 1e-6)
+    emb = emb / (sv[None, :] ** 0.10)  # natural S^0.90 spectrum!
+    emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-9)
+    emb_f32 = emb.astype(np.float32)
+    emb_f32.tofile(d / out_emb)
+    print(f"[SAVED] {out_emb} ({emb_f32.shape}) in {time.time()-t0:.1f}s!", flush=True)
+    return emb_f32
 
 
 if __name__ == "__main__":
     d = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(r"D:\tproxy\showdown\bre_ortho128k")
     if "--v2-cut" in sys.argv:
         build_v2_concept_cut(d, C_tgt=32768, max_K=32, n_sing_target=14500, min_reliable_freq=150.0, han_sing_boost=1.45)
+    elif "--from-64gb" in sys.argv:
+        build_embeddings_64gb_cpu(d, prefix="cooc64g", out_emb="emb_bwd128_64gb.f32")
+        ward_exe = d / "opt_ward_tree.exe"
+        cmd = [str(ward_exe), str(d).replace("\\", "/"), "0", "0", "1", "0.04", "0.0", "0", "embfirst_64gb", "131072", "emb_bwd128_64gb.f32"]
+        print("[WARD-64GB] Running exact full-vocab AVX2 Ward init (0s SA, 100% Hamming-free!):", " ".join(cmd), flush=True)
+        subprocess.run(cmd, check=True)
+        build_v2_concept_cut(
+            d, C_tgt=32768, max_K=32, n_sing_target=14500, min_reliable_freq=200.0, han_sing_boost=1.45,
+            emb_name="emb_bwd128_64gb.f32", ward_bin_name="embfirst_64gb.bin",
+            rel_freq_name="freq_64gb.u64", out_name="concept_cut_32k_k32_64gb.pt",
+            extras_out_name="node_v2_extras_64gb.pt",
+        )
     else:
         build_embeddings_cpu(d)
         build_geometry_cpu(d, C_tgt=32768, max_K=32)
