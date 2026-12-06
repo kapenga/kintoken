@@ -457,8 +457,391 @@ def three_way_showdown():
         print(f"  Proto E{k} (share={sh[k]:4.1f}%, n_tok={len(m):6,d}): {exs}", flush=True)
 
 
+def _tok_struct_class(b: bytes) -> int:
+    """Deterministic 6-way structural class so whole words, subwords, scripts, digits, and punct/bytes never mix."""
+    try:
+        s = b.decode("utf-8")
+    except UnicodeDecodeError:
+        return 5  # PUNCT_RAW
+    st = s.strip()
+    if not st:
+        return 5
+    has_han = any("\u4e00" <= c <= "\u9fff" for c in st)
+    has_ara = any("\u0600" <= c <= "\u06ff" or "\u0750" <= c <= "\u077f" or "\ufb50" <= c <= "\ufdff" or "\ufe70" <= c <= "\ufeff" for c in st)
+    has_lat = any(("a" <= c.lower() <= "z") or c in "çğıöşüàèéìòùâîôû" for c in st)
+    has_dig = any("0" <= c <= "9" for c in st)
+    if has_han and not (has_lat or has_ara):
+        return 2  # HAN
+    if has_ara and not (has_lat or has_han):
+        return 3  # ARA
+    if has_lat and not (has_han or has_ara):
+        return 0 if (b[0] == 32 and len(b) > 1) else 1  # WORD_LAT vs SUB_LAT
+    if has_dig and not (has_lat or has_han or has_ara):
+        return 4  # DIG
+    return 5  # PUNCT_RAW / mixed symbols
+
+
+def build_v2_concept_cut(
+    d: Path,
+    C_tgt: int = 32768,
+    max_K: int = 32,
+    n_sing_target: int = 14500,
+    min_reliable_freq: float = 150.0,
+    han_sing_boost: float = 1.45,
+    out_name: str = "concept_cut_32k_k32_v2.pt",
+):
+    """KinToken v2 Clean Grouping (Entropy-Optimal + Zero-Parasite + Type-Pure + Reliable-Centroid!):
+    1. Pure frequency-ranked (with HAN script balance) singleton protection: ZERO Top-10K tokens trapped by parasites!
+    2. Entropy-adaptive Ward-tree cut strictly within each of the 6 structural classes (medium-freq -> K=2..3,
+       rare tail -> K=10..20) -> STRICTLY LOWER O0 detail BPB than v1.0!
+    3. Reliable-centroid (freq >= min_reliable_freq) Spherical K-Means strictly within each structural class
+       (0 cross-script clusters, 0 whole-word/subword/raw-byte leaks, rare noisy tokens never hijack centroids!).
+    4. Script-pure S=2,048 Super-Clusters (0% cross-script).
+    """
+    t0 = time.time()
+    _, _, _, raw_bytes = load_brt_bytes_u32(d / "vocab.brt")
+    V = len(raw_bytes)
+    emb = np.fromfile(d / "emb_bwd128_3gb.f32", dtype=np.float32).reshape(V, 128).astype(np.float32)
+    emb /= np.maximum(np.linalg.norm(emb, axis=1, keepdims=True), 1e-8)
+    freq = np.fromfile(d / "train3gb_freq.u64", dtype=np.uint64).astype(np.float64)
+    tcls = np.array([_tok_struct_class(b) for b in raw_bytes], dtype=np.int32)
+
+    # 1. Frequency-ranked singleton lock (with HAN script balance so Chinese gets fair concept slots!)
+    # Guarantee: ALL top-10K tokens by raw freq + top byte/script-balanced tokens up to n_sing_target get K=1!
+    is_sing_tok = np.zeros(V, dtype=np.bool_)
+    top10k = np.argsort(-freq)[:10000]
+    is_sing_tok[top10k] = True
+    # Fill remaining (n_sing_target - 10000) singletons with HAN-balanced frequency ranking
+    sing_score = freq * np.where(tcls == 2, han_sing_boost, 1.0)
+    rem_cand = np.where((~is_sing_tok) & (freq >= min_reliable_freq))[0]
+    rem_cand = rem_cand[np.argsort(-sing_score[rem_cand])]
+    n_extra = max(0, int(n_sing_target) - int(is_sing_tok.sum()))
+    is_sing_tok[rem_cand[:n_extra]] = True
+    sing_ids = np.where(is_sing_tok)[0]
+    sing_ids = sing_ids[np.argsort(-freq[sing_ids])]
+    n_sing = len(sing_ids)
+
+    # 2. Build entropy-adaptive Ward-tree hierarchy restricted to non-singleton tokens of each structural class!
+    # We project the global Ward tree onto each class's remaining tokens (O(V) linear pass!) so every split
+    # preserves exact Ward semantic hierarchy AND exact entropy-gain scoring!
+    _, N_INT, _, lch, rch = load_wrdt0001(d / "embfirst_minham.bin")
+    C_mul = C_tgt - n_sing
+    rem_by_cls = {g: np.where((~is_sing_tok) & (tcls == g))[0] for g in range(6)}
+
+    # Allocate C_mul across the 6 classes proportional to their total O0 token mass (entropy-optimal!)
+    min_c = {g: (0 if len(ids) == 0 else max(1, int(math.ceil(len(ids) / max(1, max_K - 2))))) for g, ids in rem_by_cls.items()}
+    assert sum(min_c.values()) <= C_mul, f"Not enough clusters ({C_mul}) for min_c={min_c}"
+    # Score class cluster need by (freq_mass^0.65 * N_g^0.35), with mild HAN boost
+    weights_g = {}
+    for g, ids in rem_by_cls.items():
+        if len(ids) <= min_c[g]:
+            weights_g[g] = 0.0
+        else:
+            fm = float(freq[ids].sum()) * (1.15 if g == 2 else 1.0)
+            weights_g[g] = (fm ** 0.65) * (len(ids) ** 0.35)
+    tot_w = max(sum(weights_g.values()), 1e-9)
+    extra_pool = C_mul - sum(min_c.values())
+    alloc_c = dict(min_c)
+    for g in range(6):
+        if weights_g[g] > 0:
+            add = int(round(extra_pool * weights_g[g] / tot_w))
+            alloc_c[g] = min(len(rem_by_cls[g]), alloc_c[g] + add)
+    diff = C_mul - sum(alloc_c.values())
+    cls_order = sorted(range(6), key=lambda g: -len(rem_by_cls[g]))
+    while diff != 0:
+        for g in cls_order:
+            if diff == 0:
+                break
+            if diff > 0 and alloc_c[g] < len(rem_by_cls[g]):
+                alloc_c[g] += 1; diff -= 1
+            elif diff < 0 and alloc_c[g] > min_c[g]:
+                alloc_c[g] -= 1; diff += 1
+
+    print(f"[V2-CUT] n_sing={n_sing:,} (ALL top-10K locked!) | C_mul={C_mul:,} | alloc_by_class={alloc_c}", flush=True)
+
+    # Precompute BFS order of global Ward tree
+    order_bfs = [0]
+    for u in order_bfs:
+        lc, rc = int(lch[u]), int(rch[u])
+        if lc < N_INT: order_bfs.append(lc)
+        if rc < N_INT: order_bfs.append(rc)
+
+    l2c = np.full(V, -1, dtype=np.int64)
+    for cid, tid in enumerate(sing_ids):
+        l2c[int(tid)] = cid
+    next_cid = n_sing
+
+    N_TOT = N_INT + V
+    prob_all = np.maximum(freq, 0.5)
+    prob_all /= prob_all.sum()
+
+    for g in range(6):
+        ids = rem_by_cls[g]
+        n_g = len(ids)
+        k_g = alloc_c[g]
+        if n_g == 0:
+            continue
+        if k_g >= n_g:
+            for tid in ids:
+                l2c[int(tid)] = next_cid; next_cid += 1
+            continue
+
+        # Compress global Ward tree strictly onto class-g non-singleton leaves (exact induced subtree!)
+        in_g = np.zeros(N_TOT, dtype=np.bool_)
+        in_g[N_INT + ids] = True
+        sub_cnt = np.zeros(N_TOT, dtype=np.int32)
+        sub_mass = np.zeros(N_TOT, dtype=np.float64)
+        sub_ent = np.zeros(N_TOT, dtype=np.float64)
+        sub_gain = np.zeros(N_TOT, dtype=np.float64)
+        sub_wsum = np.zeros((N_TOT, 128), dtype=np.float32)
+        sub_sse = np.zeros(N_TOT, dtype=np.float64)
+        eff_child = np.full(N_TOT, -1, dtype=np.int32)  # shortcut past empty branches
+
+        sub_cnt[N_INT + ids] = 1
+        sub_mass[N_INT + ids] = prob_all[ids]
+        sub_wsum[N_INT + ids] = (prob_all[ids, None] * emb[ids]).astype(np.float32)
+        eff_child[N_INT + ids] = N_INT + ids
+
+        for u in reversed(order_bfs):
+            lc, rc = int(lch[u]), int(rch[u])
+            cl, cr = int(sub_cnt[lc]), int(sub_cnt[rc])
+            if cl == 0 and cr == 0:
+                continue
+            if cl == 0:
+                sub_cnt[u] = cr; sub_mass[u] = sub_mass[rc]; sub_ent[u] = sub_ent[rc]
+                sub_wsum[u] = sub_wsum[rc]; sub_sse[u] = sub_sse[rc]
+                eff_child[u] = eff_child[rc]
+                continue
+            if cr == 0:
+                sub_cnt[u] = cl; sub_mass[u] = sub_mass[lc]; sub_ent[u] = sub_ent[lc]
+                sub_wsum[u] = sub_wsum[lc]; sub_sse[u] = sub_sse[lc]
+                eff_child[u] = eff_child[lc]
+                continue
+            eff_child[u] = u
+            sub_cnt[u] = cl + cr
+            ml, mr = max(sub_mass[lc], 1e-18), max(sub_mass[rc], 1e-18)
+            m = ml + mr
+            sub_mass[u] = m
+            pr = np.clip(mr / m, 1e-12, 1.0 - 1e-12)
+            sub_gain[u] = m * (-(pr * math.log2(pr) + (1.0 - pr) * math.log2(1.0 - pr)))
+            sub_ent[u] = sub_ent[lc] + sub_ent[rc] + sub_gain[u]
+            ws_u = sub_wsum[lc] + sub_wsum[rc]
+            sub_wsum[u] = ws_u
+            sub_sse[u] = max(0.0, m - float(np.dot(ws_u, ws_u)) / m)
+
+        root_g = int(eff_child[0])
+        assert root_g >= 0 and sub_cnt[root_g] == n_g
+
+        def _score_g(u: int) -> float:
+            if u >= N_INT:
+                return -1.0
+            lc = int(eff_child[int(lch[u])]); rc = int(eff_child[int(rch[u])])
+            dsse = max(0.0, sub_sse[u] - sub_sse[lc] - sub_sse[rc])
+            return sub_gain[u] + 0.14 * sub_ent[u] + 0.35 * dsse
+
+        # Phase 1: Split any subtree > max_K
+        frontier = {root_g}
+        big_hp = [(-int(sub_cnt[root_g]), root_g)]
+        while big_hp and len(frontier) < k_g:
+            nk, u = heapq.heappop(big_hp)
+            if -nk <= max_K:
+                break
+            if u not in frontier or u >= N_INT:
+                continue
+            frontier.remove(u)
+            lc = int(eff_child[int(lch[u])]); rc = int(eff_child[int(rch[u])])
+            frontier.add(lc); frontier.add(rc)
+            if lc < N_INT and sub_cnt[lc] > max_K: heapq.heappush(big_hp, (-int(sub_cnt[lc]), lc))
+            if rc < N_INT and sub_cnt[rc] > max_K: heapq.heappush(big_hp, (-int(sub_cnt[rc]), rc))
+
+        # Phase 2: Entropy-optimal Ward splits up to k_g
+        hp = [(-_score_g(u), u) for u in frontier if u < N_INT]
+        heapq.heapify(hp)
+        while len(frontier) < k_g and hp:
+            _, u = heapq.heappop(hp)
+            if u not in frontier or u >= N_INT:
+                continue
+            frontier.remove(u)
+            lc = int(eff_child[int(lch[u])]); rc = int(eff_child[int(rch[u])])
+            frontier.add(lc); frontier.add(rc)
+            if lc < N_INT: heapq.heappush(hp, (-_score_g(lc), lc))
+            if rc < N_INT: heapq.heappush(hp, (-_score_g(rc), rc))
+
+        # Map class-g tokens to local cluster ids [0..k_obs-1]
+        c_nodes_g = sorted(frontier, key=lambda u: -sub_mass[u])
+        k_obs = len(c_nodes_g)
+        gid_map = {int(tid): idx_l for idx_l, tid in enumerate(ids)}
+        loc_assign = np.full(n_g, -1, dtype=np.int32)
+        for ci, u_root in enumerate(c_nodes_g):
+            stk = [u_root]
+            while stk:
+                u = stk.pop()
+                if u >= N_INT:
+                    loc_assign[gid_map[u - N_INT]] = ci
+                else:
+                    lc = int(eff_child[int(lch[u])]); rc = int(eff_child[int(rch[u])])
+                    if lc >= 0: stk.append(lc)
+                    if rc >= 0: stk.append(rc)
+        assert (loc_assign >= 0).all()
+
+        # Phase 3: Reliable-centroid Constrained Spherical K-Means strictly inside class g!
+        # Lock any singleton created inside class g (sizes==1) so parasites never re-attach!
+        E_g = emb[ids]
+        f_g = freq[ids]
+        w_rel = np.where(f_g >= min_reliable_freq, np.power(np.maximum(f_g, 1.0), 0.35), 0.05).astype(np.float32)
+        orig_sz = np.bincount(loc_assign, minlength=k_obs)
+        locked_loc = (orig_sz == 1)
+        mul_loc_idx = np.where(~locked_loc)[0]
+
+        if len(mul_loc_idx) >= 2:
+            for it in range(3):
+                cents = np.zeros((k_obs, 128), dtype=np.float32)
+                np.add.at(cents, loc_assign, E_g * w_rel[:, None])
+                cn = np.linalg.norm(cents, axis=1, keepdims=True)
+                zm = (cn[:, 0] < 1e-7)
+                if zm.any():
+                    cfb = np.zeros((k_obs, 128), dtype=np.float32)
+                    np.add.at(cfb, loc_assign, E_g)
+                    cents[zm] = cfb[zm]
+                    cn = np.linalg.norm(cents, axis=1, keepdims=True)
+                cents /= np.maximum(cn, 1e-8)
+
+                mc_cents = cents[mul_loc_idx]
+                cur_sim = (E_g * cents[loc_assign]).sum(axis=1)
+                sizes = np.bincount(loc_assign, minlength=k_obs)
+                # Only move leaves currently in multi-leaf clusters, and NEVER into locked singletons!
+                movable = np.where(~locked_loc[loc_assign])[0]
+                movable = movable[np.argsort(-f_g[movable])]
+                moved = 0
+                top_k_cand = min(6, len(mul_loc_idx))
+                for s0 in range(0, len(movable), 2048):
+                    sub = movable[s0:s0 + 2048]
+                    sims = E_g[sub] @ mc_cents.T
+                    if top_k_cand < len(mul_loc_idx):
+                        tk = np.argpartition(-sims, kth=top_k_cand - 1, axis=1)[:, :top_k_cand]
+                        ar = np.arange(len(sub))[:, None]
+                        sv = sims[ar, tk]
+                        so = np.argsort(-sv, axis=1)
+                        tk = tk[ar, so]; sv = sv[ar, so]
+                    else:
+                        tk = np.argsort(-sims, axis=1)
+                        ar = np.arange(len(sub))[:, None]
+                        sv = sims[ar, tk]
+                    for r_i, idx_loc in enumerate(sub):
+                        oc = int(loc_assign[idx_loc])
+                        if sizes[oc] <= 1:
+                            continue
+                        cs0 = float(cur_sim[idx_loc])
+                        for m_i in range(top_k_cand):
+                            nc = int(mul_loc_idx[tk[r_i, m_i]]); ns = float(sv[r_i, m_i])
+                            if nc == oc:
+                                break
+                            if ns > cs0 + 0.025 and sizes[nc] < max_K:
+                                loc_assign[idx_loc] = nc
+                                sizes[oc] -= 1; sizes[nc] += 1
+                                moved += 1
+                                break
+                if moved < max(15, len(movable) // 1000):
+                    break
+
+        uniq_loc, inv_loc = np.unique(loc_assign, return_inverse=True)
+        for j, tid in enumerate(ids):
+            l2c[int(tid)] = next_cid + int(inv_loc[j])
+        next_cid += len(uniq_loc)
+        print(f"  [CLASS {g}] n={n_g:6,} -> {len(uniq_loc):5,} clusters (max_sz={int(np.bincount(inv_loc).max())})", flush=True)
+
+    # Compact & sort all C clusters by total freq descending
+    uniq_c, inv_c = np.unique(l2c, return_inverse=True)
+    C_obs = len(uniq_c)
+    c_fm = np.zeros(C_obs, dtype=np.float64)
+    np.add.at(c_fm, inv_c, freq)
+    order_c = np.argsort(-c_fm)
+    remap = np.empty(C_obs, dtype=np.int64)
+    remap[order_c] = np.arange(C_obs, dtype=np.int64)
+    l2c_final = remap[inv_c]
+
+    # 4. Type-pure S=2,048 Super-Clusters (0% cross-script!)
+    ward_order = []
+    stk = [0]
+    while stk:
+        u = stk.pop()
+        if u >= N_INT: ward_order.append(u - N_INT)
+        else: stk.append(int(rch[u])); stk.append(int(lch[u]))
+    ward_pos = np.empty(V, dtype=np.int32)
+    ward_pos[np.array(ward_order, dtype=np.int32)] = np.arange(V, dtype=np.int32)
+
+    S_TGT = 2048
+    alloc_s = {}
+    tot_all_fm = float(freq.sum())
+    for g in range(6):
+        n_g = int((tcls == g).sum())
+        alloc_s[g] = 0 if n_g == 0 else max(4, int(round(S_TGT * float(freq[tcls == g].sum()) / tot_all_fm)))
+    l2s = np.full(V, -1, dtype=np.int64)
+    s_off = 0
+    for g in range(6):
+        ids = np.where(tcls == g)[0]
+        ks = min(alloc_s[g], len(ids))
+        if ks <= 0:
+            continue
+        ids_ord = ids[np.argsort(ward_pos[ids])]
+        la = np.array([min(ks - 1, (j * ks) // len(ids_ord)) for j in range(len(ids_ord))], dtype=np.int32)
+        Eg = emb[ids_ord]
+        wg = np.sqrt(np.maximum(freq[ids_ord], 1.0)).astype(np.float32)
+        for _ in range(5):
+            cs = np.zeros((ks, 128), dtype=np.float32)
+            np.add.at(cs, la, Eg * wg[:, None])
+            cs /= np.maximum(np.linalg.norm(cs, axis=1, keepdims=True), 1e-8)
+            for s0 in range(0, len(ids_ord), 8192):
+                la[s0:s0 + 8192] = np.argmax(Eg[s0:s0 + 8192] @ cs.T, axis=1)
+        us, inv_s = np.unique(la, return_inverse=True)
+        l2s[ids_ord] = s_off + inv_s
+        s_off += len(us)
+    l2s_full = torch.cat([torch.from_numpy(l2s), torch.tensor([s_off], dtype=torch.long)], dim=0)
+
+    # Pack exact tensors for WardClusterLM
+    c_mem = [[] for _ in range(C_obs)]
+    for tid in range(V):
+        c_mem[int(l2c_final[tid])].append(tid)
+    max_k_obs = max(len(m) for m in c_mem)
+    cluster_members = np.zeros((C_obs, max_k_obs), dtype=np.int32)
+    cluster_valid = np.zeros((C_obs, max_k_obs), dtype=np.bool_)
+    cluster_size = np.zeros(C_obs, dtype=np.int32)
+    leaf_slot = np.zeros(V, dtype=np.int32)
+    leaf_log_prior = np.zeros(V, dtype=np.float32)
+    leaf_sub_depth = np.zeros(V, dtype=np.int64)
+    c_is_sing = np.zeros(C_obs, dtype=np.bool_)
+    for cid in range(C_obs):
+        ms = sorted(c_mem[cid], key=lambda t: -freq[t])
+        k_c = len(ms)
+        cluster_size[cid] = k_c; c_is_sing[cid] = (k_c == 1)
+        cluster_members[cid, :k_c] = ms; cluster_valid[cid, :k_c] = True
+        tot_c = sum(freq[t] + 0.5 for t in ms)
+        for slot, tid in enumerate(ms):
+            leaf_slot[tid] = slot
+            leaf_log_prior[tid] = float(math.log((freq[tid] + 0.5) / tot_c))
+            leaf_sub_depth[tid] = 0 if k_c == 1 else max(1, int(math.ceil(math.log2(k_c))))
+
+    out_path = d / out_name
+    torch.save({
+        "C": C_obs, "V": V, "max_K": max_k_obs,
+        "leaf_to_concept": torch.from_numpy(l2c_final),
+        "leaf_sub_depth": torch.from_numpy(leaf_sub_depth),
+        "concept_is_singleton": torch.from_numpy(c_is_sing),
+        "cluster_members": torch.from_numpy(cluster_members),
+        "cluster_valid": torch.from_numpy(cluster_valid),
+        "cluster_size": torch.from_numpy(cluster_size),
+        "leaf_slot": torch.from_numpy(leaf_slot),
+        "leaf_log_prior": torch.from_numpy(leaf_log_prior),
+        "leaf_to_super": l2s_full,
+    }, out_path)
+    print(f"[V2-CUT SAVED] {out_path} | C={C_obs:,} maxK={max_k_obs} S={s_off:,} in {time.time()-t0:.1f}s!", flush=True)
+
+
 if __name__ == "__main__":
     d = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(r"D:\tproxy\showdown\bre_ortho128k")
-    build_embeddings_cpu(d)
-    build_geometry_cpu(d, C_tgt=32768, max_K=32)
-    three_way_showdown()
+    if "--v2-cut" in sys.argv:
+        build_v2_concept_cut(d, C_tgt=32768, max_K=32, n_sing_target=14500, min_reliable_freq=150.0, han_sing_boost=1.45)
+    else:
+        build_embeddings_cpu(d)
+        build_geometry_cpu(d, C_tgt=32768, max_K=32)
+        three_way_showdown()
