@@ -17,12 +17,12 @@ All models below use the **exact same 2026 Frontier MoE + Muon + Engram v2 Trans
 
 | Tokenizer / Run | Vocab `V` (`B/tok`) | Steps (`375 MB`) | `150 MB` BPB | `300 MB` BPB | **`375 MB` BPB** | Wall-Clock (RTX 5000 Ada) |
 |---|---:|---:|---:|---:|---:|---:|
-| `32K BPE` Control (Same MoE Engine) | `32,768` (`4.00`) | `3,812` (`+24%` FLOPs) | `1.46741` | `1.32950` | *finishing* | ~`90m` |
+| `32K BPE` Control (Same MoE Engine) | `32,768` (`4.00`) | `3,812` (`+24.1%` FLOPs) | `1.46741` | `1.32950` | **`1.30897`** | `91.3m` |
 | `cw128k` Free MoE | `131,072` (`5.04`) | `3,030` | `1.49438` | `1.36392` | `1.34539` | `88.6m` |
 | `BreSent-128K` MoE | `131,072` (`4.87`) | `3,131` | `1.45478` | `1.33124` | `1.31369` | `80.8m` |
 | **`KinToken` (`OrthoFactor-128K` MoE)** | **`131,072` (`4.97`)** | **`3,071`** | **`1.43654`** | **`1.31341`** | **`1.29616`** | **`79.6m`** |
 
-- **`KinToken` breaks `1.30 bpb` at `375 MB` (`1.29616` = `1.23301 concept + 0.05261 leaf + 0.01053 ortho`)** — beating `32K BPE` on the exact same frontier engine by **`-0.03087 bpb` at `150 MB`** and **`-0.01609 bpb` at `300 MB`**, while using **`~20%` fewer FLOPs** and running **`~13%` faster**.
+- **`KinToken` breaks `1.30 bpb` at `375 MB` (`1.29616` = `1.23301 concept + 0.05261 leaf + 0.01053 ortho`)** — beating `32K BPE` on the exact same frontier engine by **`-0.01281 bpb` at `375 MB`** (`-0.03087` at `150 MB`, `-0.01609` at `300 MB`), while using **`19.4%` fewer FLOPs/tokens** and running **`12.8%` faster (`79.6m` vs `91.3m`)**.
 
 ---
 
