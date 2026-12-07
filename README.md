@@ -67,7 +67,9 @@ Both runs below use the **exact same unmodified MoE + Muon Transformer backbone*
 
 - Exact `375 MB` lossless decomposition: **`1.29616 bpb` = `1.23301` (Concept) + `0.05261` (Kin Leaf) + `0.01053` (Surface Ortho)**.
 - Per-language at `375 MB`: `fw_edu 1.2491` (`-0.0236` vs BPE), `ita 1.3350` (`-0.0239`), `tur 1.3142` (`-0.0031`), `fas 0.8763` (`-0.0144`), `cmn 1.7398` (`+0.0086`).
-- **Scaling proof (`3.00 GB` single epoch):** Currently running (`750 MB` midpoint already at **`1.26938 bpb`** at peak LR before cosine cooldown).
+- **Scaling Proof (`3.00 GB` single epoch, `24,566` steps, `10.4h` on single RTX 5000 Ada, zero external retrieval):**
+  - `375 MB`: `1.33832` → `750 MB`: `1.26938` → `1.50 GB`: `1.19943` → `2.25 GB`: `1.14240` → **`3.00 GB`: `1.11517 bpb`**!
+  - Exact `3.00 GB` decomposition: **`1.11517` = `1.06666` (Concept) + `0.03982` (Kin Leaf) + `0.00870` (Surface Ortho)** (`fw_edu 1.0748`, `ita 1.1463`, `tur 1.1171`, `fas 0.7548`, `cmn 1.5117`).
 
 ### Upcoming Public Reproducibility Benchmark
 To make every comparison 100% replayable by anyone without relying on internal baselines, our next benchmark suite will compare **`KinToken`** directly against widely used public tokenizers from **TokSuite** (e.g., **Mistral, Llama-3, Qwen, tiktoken**) on the same public `3.00 GB` `toksuite_pretraining_data` split.
