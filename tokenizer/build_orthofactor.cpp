@@ -385,7 +385,17 @@ int main(int argc, char** argv) {
     std::vector<float> cost(toks.size(), 15.0f);
     for (size_t v = 0; v < 256; ++v) cost[v] = 16.0f;
     for (size_t v = 256; v < toks.size(); ++v) cost[v] = 13.0f;
-    std::vector<uint32_t> stages = {220000u, 160000u, target_V, target_V, target_V};
+    std::vector<uint32_t> stages;
+    if ((uint32_t)toks.size() > target_V) {
+        uint32_t diff = (uint32_t)toks.size() - target_V;
+        uint32_t mid1 = target_V + (diff * 2) / 3;
+        uint32_t mid2 = target_V + diff / 3;
+        if (mid1 > target_V) stages.push_back(mid1);
+        if (mid2 > target_V && mid2 < mid1) stages.push_back(mid2);
+    }
+    stages.push_back(target_V);
+    stages.push_back(target_V);
+    stages.push_back(target_V);
     FastTrie trie; int n_threads = omp_get_max_threads();
 
     for (size_t st = 0; st < stages.size(); ++st) {

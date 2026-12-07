@@ -900,15 +900,19 @@ if __name__ == "__main__":
     if "--v2-cut" in sys.argv:
         build_v2_concept_cut(d, C_tgt=32768, max_K=32, n_sing_target=14500, min_reliable_freq=150.0, han_sing_boost=1.45)
     elif "--from-64gb" in sys.argv:
+        max_k = 64 if "--max-k64" in sys.argv else 32
+        out_cut = f"concept_cut_32k_k{max_k}_64gb.pt"
         build_embeddings_64gb_cpu(d, prefix="cooc64g", out_emb="emb_bwd128_64gb.f32")
         ward_exe = d / "opt_ward_tree.exe"
+        if not ward_exe.exists():
+            ward_exe = Path(r"D:\tproxy\showdown\orthofactor128k\opt_ward_tree.exe")
         cmd = [str(ward_exe), str(d).replace("\\", "/"), "0", "0", "1", "0.04", "0.0", "0", "embfirst_64gb", "131072", "emb_bwd128_64gb.f32"]
-        print("[WARD-64GB] Running exact full-vocab AVX2 Ward init (0s SA, 100% Hamming-free!):", " ".join(cmd), flush=True)
+        print("[WARD-64GB] Running exact AVX2 Ward init (0s SA, 100% Hamming-free!):", " ".join(cmd), flush=True)
         subprocess.run(cmd, check=True)
         build_v2_concept_cut(
-            d, C_tgt=32768, max_K=32, n_sing_target=14500, min_reliable_freq=200.0, han_sing_boost=1.45,
+            d, C_tgt=32768, max_K=max_k, n_sing_target=14500, min_reliable_freq=200.0, han_sing_boost=1.45,
             emb_name="emb_bwd128_64gb.f32", ward_bin_name="embfirst_64gb.bin",
-            rel_freq_name="freq_64gb.u64", out_name="concept_cut_32k_k32_64gb.pt",
+            rel_freq_name="freq_64gb.u64", out_name=out_cut,
             extras_out_name="node_v2_extras_64gb.pt",
         )
     else:

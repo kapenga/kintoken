@@ -162,13 +162,14 @@ static std::vector<DocSpan> group_windows_to_docs(const std::vector<uint32_t>& l
 int main(int argc, char** argv) {
     auto t0 = std::chrono::steady_clock::now();
     std::string out_dir = (argc >= 2) ? argv[1] : "D:/tproxy/showdown/orthofactor128k";
+    uint64_t cap_mb = (argc >= 3) ? std::stoull(argv[2]) : 100ULL;
     std::string win_dir = "D:/tproxy/windows";
     auto tr_raw = load_vec<uint8_t>(win_dir + "/train_windows.bin");
     auto tr_lens = load_vec<uint32_t>(win_dir + "/train_lengths.u32");
     auto tr_langs = load_vec<uint8_t>(win_dir + "/train_langs.u8");
     auto tr_docs = group_windows_to_docs(tr_lens, tr_langs);
 
-    uint64_t cap = 100ULL * 1024ULL * 1024ULL, lb[5] = {};
+    uint64_t cap = cap_mb * 1024ULL * 1024ULL, lb[5] = {};
     std::ofstream fl(out_dir + "/train_of_lines.txt", std::ios::binary);
     std::vector<uint8_t> buf; buf.reserve(4 * 1024 * 1024);
     uint64_t n_docs = 0;
