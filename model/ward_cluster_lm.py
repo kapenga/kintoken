@@ -34,6 +34,7 @@ import numpy as np
 import torch
 from torch import nn
 from torch.nn import functional as F
+import torch.utils.checkpoint as _ckpt
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from utils import RMSNorm, load_brt_bytes_u32, LANG_NAMES, CausalRoPEBlockV2
@@ -414,7 +415,7 @@ class WardClusterLM(nn.Module):
         self.super_mtp = int(super_mtp)
         self.super_mtp_weight = float(super_mtp_weight)
 
-        if self.use_moe:
+        if self.ward_moe_prior:
             if moe_soft_proto is not None:
                 assert int(moe_soft_proto["E"]) == moe_experts, f"Proto E={moe_soft_proto['E']} != {moe_experts}"
                 self.register_buffer("leaf_to_branch", moe_soft_proto["hard_branch"].long())
@@ -1015,15 +1016,32 @@ class WardClusterLM(nn.Module):
         else:
             alpha_c_flat = None; past_c_flat = None; score_flat = None
         loss_c = torch.zeros((), device=toks.device, dtype=torch.float32)
-        for i in range(0, h_flat.shape[0], 1024):
-            lg = F.linear(h_flat[i:i + 1024], w_c).float()
-            if alpha_c_flat is not None:
+        chunk_sz = max(128, min(1024, (32768 * 1024) // max(self.C, 1)))
+        use_ckpt_ce = (self.C > 65536) and torch.is_grad_enabled()
+
+        def _ce_chunk(h_sub, w_sub, c_sub, a_sub, p_sub, s_sub):
+            lg = F.linear(h_sub, w_sub).float()
+            if a_sub is not None:
                 buf = torch.zeros_like(lg)
-                buf.scatter_add_(1, past_c_flat[i:i + 1024], score_flat[i:i + 1024])
-                lg = lg + alpha_c_flat[i:i + 1024] * torch.log1p(buf)
+                buf.scatter_add_(1, p_sub, s_sub)
+                lg = lg + a_sub * torch.log1p(buf)
             if self.softcap > 0.0:
                 lg = self.softcap * torch.tanh(lg / self.softcap)
-            loss_c = loss_c + F.cross_entropy(lg, c_flat[i:i + 1024], reduction="sum")
+            return F.cross_entropy(lg, c_sub, reduction="sum")
+
+        for i in range(0, h_flat.shape[0], chunk_sz):
+            j = i + chunk_sz
+            h_sub = h_flat[i:j]
+            c_sub = c_flat[i:j]
+            a_sub = alpha_c_flat[i:j] if alpha_c_flat is not None else None
+            p_sub = past_c_flat[i:j] if past_c_flat is not None else None
+            s_sub = score_flat[i:j] if score_flat is not None else None
+            if use_ckpt_ce:
+                loss_c = loss_c + _ckpt.checkpoint(
+                    _ce_chunk, h_sub, w_c, c_sub, a_sub, p_sub, s_sub, use_reentrant=False
+                )
+            else:
+                loss_c = loss_c + _ce_chunk(h_sub, w_c, c_sub, a_sub, p_sub, s_sub)
         loss_d, _ = self.compute_cluster_leaf_loss(h_core, prev_det, e_ngram, toks, doc_ids=doc_ids)
         loss_m, _ = self.compute_ortho_loss(h_core, prev_det, toks, modes)
         loss_main = (loss_c + loss_d + loss_m) / float(B * S)
