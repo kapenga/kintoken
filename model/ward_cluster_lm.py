@@ -191,18 +191,29 @@ class BlockAttnRes(nn.Module):
 
 
 class WardEngramV2Memory(nn.Module):
-    """Ward-Engram v2: Multi-Resolution Streams x 4-Head Bloom Prime Hashing (Optional Fused Table + Ortho Stream!)."""
+    """Ward-Engram v2/v3: Multi-Resolution Streams x 4-Head Bloom Prime Hashing.
+
+    v3 (--engram-v3) fixes v2 hash-collision saturation:
+      - Drops redundant char/suffix streams (already covered by Canon-A/B + f4/l4 input bytes)
+      - Halves d_head (16 -> 8) and widens hash tables 4x (262K-524K buckets) at ~same VRAM!
+      - Always uses 1 fused lookup table + optional Engram dropout to prevent sparse overfitting!
+    """
 
     def __init__(self, geom: dict, cut: dict, f4: torch.Tensor, l4: torch.Tensor,
                  d_head: int = 16, scale_mult: float = 1.0,
-                 use_ortho: bool = False, fused_table: bool = False):
+                 use_ortho: bool = False, fused_table: bool = False,
+                 v3_mode: bool = False, dropout: float = 0.0):
         super().__init__()
         V = int(geom["V"])
         C = int(cut["C"])
         self.bos_tok = V
         self.bos_c = C
         self.use_ortho = use_ortho
-        self.fused = fused_table
+        self.v3_mode = v3_mode
+        self.fused = fused_table or v3_mode
+        self.dropout_p = float(dropout)
+        if v3_mode:
+            d_head = 8
 
         l2c = torch.cat([cut["leaf_to_concept"].long(), torch.tensor([C], dtype=torch.long)], dim=0)
         l2s, n_super = build_ward_super_map(geom, cut, climb=3)
@@ -230,18 +241,30 @@ class WardEngramV2Memory(nn.Module):
         ]
         self.p_seeds = P_SEEDS
 
-        self.specs = [
-            ("ex2",     _sz(131071)),  # (p1, p2) exact superword bigram
-            ("c2",      _sz(65537)),   # (c1, c2) Ward Concept bigram
-            ("c3",      _sz(131063)),  # (c1, c2, c3) Ward Concept trigram
-            ("c_skip",  _sz(65521)),   # (c1, c3) Ward Concept skip-bigram (discontinuous syntax!)
-            ("s3",      _sz(32771)),   # (s1, s2, s3) Ward Super-Cluster trigram
-            ("utf8_b2", _sz(131059)),  # (l4(p2), f4(p1), l4(p1)) UTF-8 boundary char-n-gram
-            ("suf_c2",  _sz(65519)),   # (l4(p1), c1, c2) morphological suffix + Concept bigram
-        ]
-        if self.use_ortho:
-            # Causal surface-mode transition stream: (p1, prev_mode1, prev_mode2)
-            self.specs.append(("ortho_m2", _sz(65519)))
+        if self.v3_mode:
+            # 4x wider low-collision tables at d_head=8 (~44.0M params @ scale_mult=0.75, e_dim=192 -> 2.7x faster gates!)
+            self.specs = [
+                ("ex2",     _sz(524287)),  # (p1, p2) exact superword bigram
+                ("c2",      _sz(262147)),  # (c1, c2) KinToken Concept bigram
+                ("c3",      _sz(524269)),  # (c1, c2, c3) KinToken Concept trigram
+                ("c_skip",  _sz(262139)),  # (c1, c3) Concept skip-bigram
+                ("s3",      _sz(131071)),  # (s1, s2, s3) Super-Concept trigram
+            ]
+            if self.use_ortho:
+                self.specs.append(("ortho_m2", _sz(131063)))
+        else:
+            self.specs = [
+                ("ex2",     _sz(131071)),  # (p1, p2) exact superword bigram
+                ("c2",      _sz(65537)),   # (c1, c2) Ward Concept bigram
+                ("c3",      _sz(131063)),  # (c1, c2, c3) Ward Concept trigram
+                ("c_skip",  _sz(65521)),   # (c1, c3) Ward Concept skip-bigram (discontinuous syntax!)
+                ("s3",      _sz(32771)),   # (s1, s2, s3) Ward Super-Cluster trigram
+                ("utf8_b2", _sz(131059)),  # (l4(p2), f4(p1), l4(p1)) UTF-8 boundary char-n-gram
+                ("suf_c2",  _sz(65519)),   # (l4(p1), c1, c2) morphological suffix + Concept bigram
+            ]
+            if self.use_ortho:
+                # Causal surface-mode transition stream: (p1, prev_mode1, prev_mode2)
+                self.specs.append(("ortho_m2", _sz(65519)))
 
         self.e_dim = len(self.specs) * self.n_heads * d_head
 
@@ -274,7 +297,6 @@ class WardEngramV2Memory(nn.Module):
 
         c1 = self.leaf_to_concept[p1]; c2 = self.leaf_to_concept[p2]; c3 = self.leaf_to_concept[p3]
         s1 = self.leaf_to_super[p1]; s2 = self.leaf_to_super[p2]; s3 = self.leaf_to_super[p3]
-        f4_1 = self.tok_f4_key[p1]; l4_1 = self.tok_l4_key[p1]; l4_2 = self.tok_l4_key[p2]
 
         lookup_ids = {
             "ex2":     [p1, p2],
@@ -282,9 +304,11 @@ class WardEngramV2Memory(nn.Module):
             "c3":      [c1, c2, c3],
             "c_skip":  [c1, c3],
             "s3":      [s1, s2, s3],
-            "utf8_b2": [l4_2, f4_1, l4_1],
-            "suf_c2":  [l4_1, c1, c2],
         }
+        if not self.v3_mode:
+            f4_1 = self.tok_f4_key[p1]; l4_1 = self.tok_l4_key[p1]; l4_2 = self.tok_l4_key[p2]
+            lookup_ids["utf8_b2"] = [l4_2, f4_1, l4_1]
+            lookup_ids["suf_c2"] = [l4_1, c1, c2]
         if self.use_ortho:
             if modes is not None:
                 m1 = _shift_prev_k(modes, 1, 6, doc_ids=doc_ids)
@@ -303,16 +327,20 @@ class WardEngramV2Memory(nn.Module):
                 for hi in range(self.n_heads):
                     idx_all.append(_hash_ngram(ids, self.p_seeds[hi][:k_ord], sz) + self.fused_offsets[k_slot])
                     k_slot += 1
-            return self.fused_table(torch.stack(idx_all, dim=-1)).flatten(-2)
+            out = self.fused_table(torch.stack(idx_all, dim=-1)).flatten(-2)
+        else:
+            parts = []
+            for name, sz in self.specs:
+                ids = lookup_ids[name]
+                k_ord = len(ids)
+                for hi in range(self.n_heads):
+                    idx = _hash_ngram(ids, self.p_seeds[hi][:k_ord], sz)
+                    parts.append(self.tables[f"{name}_h{hi}"](idx))
+            out = torch.cat(parts, dim=-1)
 
-        parts = []
-        for name, sz in self.specs:
-            ids = lookup_ids[name]
-            k_ord = len(ids)
-            for hi in range(self.n_heads):
-                idx = _hash_ngram(ids, self.p_seeds[hi][:k_ord], sz)
-                parts.append(self.tables[f"{name}_h{hi}"](idx))
-        return torch.cat(parts, dim=-1)
+        if self.training and self.dropout_p > 0.0:
+            out = F.dropout(out, p=self.dropout_p, training=True)
+        return out
 
 
 class WardClusterLM(nn.Module):
@@ -350,6 +378,9 @@ class WardClusterLM(nn.Module):
         fast_ortho_head: bool = False,
         fused_engram: bool = False,
         engram_ortho: bool = False,
+        engram_v3: bool = False,
+        engram_dropout: float = 0.0,
+        in_doc_copy: bool = False,
         super_mtp: int = 0,
         super_mtp_weight: float = 0.15,
         max_seq: int = 1024,
@@ -363,10 +394,13 @@ class WardClusterLM(nn.Module):
         self.d_leaf = d_leaf; self.leaf_rank = leaf_rank; self.tok_in_rank = tok_in_rank
         self.softcap = softcap
         self.modern_backbone = modern_backbone or use_moe
-        self.use_engram_v2 = engram_v2
+        self.use_engram_v2 = engram_v2 or engram_v3
+        self.engram_v3 = engram_v3
+        self.engram_dropout = float(engram_dropout)
         self.engram_layers = tuple(int(x) for x in engram_layers)
-        self.engram_to_detail = engram_to_detail and engram_v2
+        self.engram_to_detail = engram_to_detail and self.use_engram_v2
         self.same_concept_mem = same_concept_mem
+        self.in_doc_copy = in_doc_copy
         self.use_moe = use_moe
         self.moe_experts = moe_experts
         self.moe_topk = moe_topk
@@ -375,7 +409,7 @@ class WardClusterLM(nn.Module):
         self.tie_tok_id = tie_tok_id
         self.drop_wsum = drop_wsum
         self.fast_ortho_head = fast_ortho_head
-        self.fused_engram = fused_engram
+        self.fused_engram = fused_engram or engram_v3
         self.engram_ortho = engram_ortho and (ortho_types is not None)
         self.super_mtp = int(super_mtp)
         self.super_mtp_weight = float(super_mtp_weight)
@@ -496,10 +530,11 @@ class WardClusterLM(nn.Module):
         # =====================================================================
         # PART 3: Ward-Engram v2 Conditional Memory (Multi-Layer + Engram-to-Detail Highway!)
         # =====================================================================
-        if engram_v2:
+        if self.use_engram_v2:
             self.ward_engram = WardEngramV2Memory(
                 geom, cut, f4, l4, d_head=16, scale_mult=engram_scale,
                 use_ortho=self.engram_ortho, fused_table=self.fused_engram,
+                v3_mode=self.engram_v3, dropout=self.engram_dropout,
             )
             self.engram_gates = nn.ModuleDict({
                 str(li): WardEngramLayerGate(self.ward_engram.e_dim, d_model, init_gate=0.05)
@@ -598,6 +633,27 @@ class WardClusterLM(nn.Module):
             self.ortho_w13 = None
             self.ortho_w2 = None
             self.ortho_tok_delta = None
+
+        # Strictly-Causal In-Document Dynamic N-Gram Copy Pointer (zero external index, 0.00e+00 leak!)
+        # Matches past (v_{t-1}), (v_{t-1}, v_{t-2}), and (c_{t-1}, c_{t-2}) strictly at j < t in the SAME doc,
+        # boosting both Level-1 Concept logits and Level-2 Kin Leaf logits with context-gated log1p recency!
+        if self.in_doc_copy:
+            self.copy_c_gate = nn.Linear(d_model, 1, bias=True)
+            self.copy_l_gate = nn.Linear(d_model, 1, bias=True)
+            nn.init.zeros_(self.copy_c_gate.weight)
+            nn.init.constant_(self.copy_c_gate.bias, -1.5)  # gentle ~0.18 init gate
+            nn.init.zeros_(self.copy_l_gate.weight)
+            nn.init.constant_(self.copy_l_gate.bias, -1.5)
+            self.copy_w_tok1 = nn.Parameter(torch.tensor(0.35))
+            self.copy_w_tok2 = nn.Parameter(torch.tensor(1.50))
+            self.copy_w_con2 = nn.Parameter(torch.tensor(0.50))
+            self.copy_w_lrep = nn.Parameter(torch.tensor(0.30))
+            self.copy_decay = nn.Parameter(torch.tensor(0.25))
+            self.copy_c_scale = nn.Parameter(torch.tensor(2.0))
+            self.copy_l_scale = nn.Parameter(torch.tensor(2.0))
+        else:
+            self.copy_c_gate = None
+            self.copy_l_gate = None
 
         # Optional Strictly-Causal In-Doc Same-Concept Leaf Copy Cache (direct slot probability boost!)
         if same_concept_mem:
@@ -723,8 +779,50 @@ class WardClusterLM(nn.Module):
         h_core = self.out_norm(x)
         return h_core, prev_det, e_ngram
 
-    def compute_concept_logits(self, h_core: torch.Tensor) -> torch.Tensor:
+    def compute_indoc_copy_weights(self, toks: torch.Tensor, doc_ids=None):
+        """Strictly-causal in-doc n-gram match matrix [B, S, S] (nonzero ONLY for j < t, same doc, non-BOS!)."""
+        B, S = toks.shape
+        dev = toks.device
+        prev1 = _shift_prev_k(toks, 1, self.bos_id, doc_ids=doc_ids)
+        prev2 = _shift_prev_k(toks, 2, self.bos_id, doc_ids=doc_ids)
+        c1 = self.leaf_to_concept[prev1]
+        c2 = self.leaf_to_concept[prev2]
+
+        idx = torch.arange(S, device=dev)
+        dist = idx[:, None] - idx[None, :]  # [S, S], > 0 strictly for j < t!
+        causal_strict = (dist > 0).unsqueeze(0)
+        if doc_ids is not None:
+            causal_strict = causal_strict & (doc_ids[:, :, None] == doc_ids[:, None, :])
+
+        v1_ok = (prev1 != self.bos_id)
+        v2_ok = v1_ok & (prev2 != self.bos_id)
+        m_tok1 = causal_strict & v1_ok[:, :, None] & (prev1[:, :, None] == prev1[:, None, :])
+        m_tok2 = m_tok1 & v2_ok[:, :, None] & (prev2[:, :, None] == prev2[:, None, :])
+        m_con2 = (
+            causal_strict
+            & v2_ok[:, :, None]
+            & (c1[:, :, None] == c1[:, None, :])
+            & (c2[:, :, None] == c2[:, None, :])
+        )
+
+        rec = torch.exp(-F.softplus(self.copy_decay) * torch.log1p(dist.clamp(min=0).float())).unsqueeze(0)
+        w1 = F.softplus(self.copy_w_tok1)
+        w2 = F.softplus(self.copy_w_tok2)
+        wc2 = F.softplus(self.copy_w_con2)
+        score = (w1 * m_tok1.float() + w2 * m_tok2.float() + wc2 * m_con2.float()) * rec
+        return score, causal_strict, rec
+
+    def compute_concept_logits(self, h_core: torch.Tensor, toks: torch.Tensor = None, doc_ids=None) -> torch.Tensor:
         logits_c = F.linear(h_core, self.concept_head_weight()).float()
+        if self.in_doc_copy and toks is not None:
+            B, S, _ = h_core.shape
+            score, _, _ = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)  # [B, S, S]
+            tgt_c = self.leaf_to_concept[toks]                                     # [B, S]
+            alpha_c = torch.sigmoid(self.copy_c_gate(h_core).float()) * F.softplus(self.copy_c_scale)  # [B, S, 1]
+            past_c = tgt_c.unsqueeze(1).expand(B, S, S)
+            buf = torch.zeros_like(logits_c)
+            buf.scatter_add_(2, past_c, score)
+            logits_c = logits_c + alpha_c * torch.log1p(buf)
         if self.softcap > 0.0:
             logits_c = self.softcap * torch.tanh(logits_c / self.softcap)
         return logits_c
@@ -802,6 +900,19 @@ class WardClusterLM(nn.Module):
             gain = F.softplus(self.mem_gain - 2.0) * 4.0
             sharp = F.softplus(self.mem_sharp)
             logits_l = logits_l + gain * torch.log1p(sharp * p_copy)
+
+        # Strictly-Causal In-Document Dynamic N-Gram Leaf Copy Boost (j < t, same doc, same concept!)
+        if self.in_doc_copy:
+            score_c, causal_strict, rec = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)
+            same_c_past = causal_strict & (tgt_c[:, :, None] == tgt_c[:, None, :])
+            w_lrep = F.softplus(self.copy_w_lrep)
+            leaf_score = (score_c + w_lrep * rec) * same_c_past.float()  # [B, S, S]
+            w_sel = leaf_score[bi, ti]                                    # [N, S]
+            past_slots = self.leaf_slot[toks[bi]]                         # [N, S]
+            p_copy = torch.zeros((bi.shape[0], k_max_b), device=toks.device, dtype=torch.float32)
+            p_copy.scatter_add_(1, past_slots.clamp(max=k_max_b - 1), w_sel)
+            alpha_l = torch.sigmoid(self.copy_l_gate(h_sel).float()) * F.softplus(self.copy_l_scale)
+            logits_l = logits_l + alpha_l * torch.log1p(p_copy)
 
         if self.softcap > 0.0:
             logits_l = self.softcap * torch.tanh(logits_l / self.softcap)
@@ -896,9 +1007,20 @@ class WardClusterLM(nn.Module):
         h_flat = h_core.reshape(-1, self.d_model)
         c_flat = tgt_c.reshape(-1)
         w_c = self.concept_head_weight()
+        if self.in_doc_copy:
+            copy_score, _, _ = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)  # [B, S, S]
+            alpha_c_flat = (torch.sigmoid(self.copy_c_gate(h_core).float()) * F.softplus(self.copy_c_scale)).reshape(-1, 1)
+            past_c_flat = tgt_c.unsqueeze(1).expand(B, S, S).reshape(-1, S)
+            score_flat = copy_score.reshape(-1, S)
+        else:
+            alpha_c_flat = None; past_c_flat = None; score_flat = None
         loss_c = torch.zeros((), device=toks.device, dtype=torch.float32)
         for i in range(0, h_flat.shape[0], 1024):
             lg = F.linear(h_flat[i:i + 1024], w_c).float()
+            if alpha_c_flat is not None:
+                buf = torch.zeros_like(lg)
+                buf.scatter_add_(1, past_c_flat[i:i + 1024], score_flat[i:i + 1024])
+                lg = lg + alpha_c_flat[i:i + 1024] * torch.log1p(buf)
             if self.softcap > 0.0:
                 lg = self.softcap * torch.tanh(lg / self.softcap)
             loss_c = loss_c + F.cross_entropy(lg, c_flat[i:i + 1024], reduction="sum")
@@ -925,10 +1047,10 @@ def verify_zero_leak_cpu(model: WardClusterLM, data_dir: Path, device):
     did = torch.cat([torch.zeros(L0, dtype=torch.long), torch.ones(L1, dtype=torch.long)]).unsqueeze(0)
     pid = torch.cat([torch.arange(L0), torch.arange(L1)]).unsqueeze(0)
 
-    # Temporarily perturb zero-init weights so EVERY path (incl. OrthoMode & v2 heads!) is tested non-trivially!
+    # Temporarily perturb zero-init weights so EVERY path (incl. OrthoMode, InDocCopy & v2 heads!) is tested non-trivially!
     saved = {}
     for nm, p in model.named_parameters():
-        if any(k in nm for k in ("canon_", "attn_res.queries", "emb_tok_low", "emb_tok_id", "leaf_out_u", "mem_gain", "ortho_w2", "ortho_tok_delta")):
+        if any(k in nm for k in ("canon_", "attn_res.queries", "emb_tok_low", "emb_tok_id", "leaf_out_u", "mem_gain", "ortho_w2", "ortho_tok_delta", "copy_c_gate", "copy_l_gate")):
             saved[nm] = p.data.clone()
             torch.manual_seed(123)
             p.data.add_(torch.randn_like(p.data) * 0.5)
@@ -936,7 +1058,7 @@ def verify_zero_leak_cpu(model: WardClusterLM, data_dir: Path, device):
     with torch.no_grad():
         W_all = model.materialize_all_leaf_keys(chunk=131072)
         hc_f, pd_f, en_f = model.encode_streams(t_cat, doc_ids=did, pos_ids=pid, modes=m_cat)
-        lc_f = model.compute_concept_logits(hc_f)
+        lc_f = model.compute_concept_logits(hc_f, toks=t_cat, doc_ids=did)
         _, ld_f = model.compute_cluster_leaf_loss(hc_f, pd_f, en_f, t_cat, doc_ids=did, W_leaf_all=W_all)
         _, lm_f = model.compute_ortho_loss(hc_f, pd_f, t_cat, m_cat, W_leaf_all=W_all)
         p_c_err = (F.softmax(lc_f[0], dim=-1).sum(dim=-1) - 1.0).abs().max().item()
@@ -948,7 +1070,7 @@ def verify_zero_leak_cpu(model: WardClusterLM, data_dir: Path, device):
         m_cor = m_cat.clone() if m_cat is not None else None
         if m_cor is not None: m_cor[0, cut:] = 0
         hc_c, pd_c, en_c = model.encode_streams(t_cor, doc_ids=did, pos_ids=pid, modes=m_cor)
-        lc_c = model.compute_concept_logits(hc_c)
+        lc_c = model.compute_concept_logits(hc_c, toks=t_cor, doc_ids=did)
         _, ld_c = model.compute_cluster_leaf_loss(hc_c, pd_c, en_c, t_cor, doc_ids=did, W_leaf_all=W_all)
         _, lm_c = model.compute_ortho_loss(hc_c, pd_c, t_cor, m_cor, W_leaf_all=W_all)
         intra_c = (lc_f[0, :cut] - lc_c[0, :cut]).abs().max().item()
@@ -964,7 +1086,7 @@ def verify_zero_leak_cpu(model: WardClusterLM, data_dir: Path, device):
         m_iso = m_cat.clone() if m_cat is not None else None
         if m_iso is not None: m_iso[0, :L0] = 0
         hc_i, pd_i, en_i = model.encode_streams(t_iso, doc_ids=did, pos_ids=pid, modes=m_iso)
-        lc_i = model.compute_concept_logits(hc_i)
+        lc_i = model.compute_concept_logits(hc_i, toks=t_iso, doc_ids=did)
         _, ld_i = model.compute_cluster_leaf_loss(hc_i, pd_i, en_i, t_iso, doc_ids=did, W_leaf_all=W_all)
         _, lm_i = model.compute_ortho_loss(hc_i, pd_i, t_iso, m_iso, W_leaf_all=W_all)
         inter_c = (lc_f[0, L0:] - lc_i[0, L0:]).abs().max().item()
@@ -1044,9 +1166,7 @@ def eval_dev_exact(model: WardClusterLM, data_dir: Path, device):
             m_seq = modes_t[bi:bi + 1, :L] if modes_t is not None else None
             c_seq = model.leaf_to_concept[t_seq[0]]
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
-                lc = F.linear(h_core[bi, :L], w_c).float()
-                if model.softcap > 0.0:
-                    lc = model.softcap * torch.tanh(lc / model.softcap)
+                lc = model.compute_concept_logits(h_core[bi:bi + 1, :L], toks=t_seq)[0]
                 en_sub = e_ngram[bi:bi + 1, :L] if e_ngram is not None else None
                 loss_d, _ = model.compute_cluster_leaf_loss(
                     h_core[bi:bi + 1, :L], prev_det[bi:bi + 1, :L], en_sub, t_seq, W_leaf_all=W_leaf_all
@@ -1157,6 +1277,10 @@ def main():
     ap.add_argument("--fast-ortho-head", action="store_true", help="Avoid redundant _compute_leaf_keys/torch.unique in ortho head")
     ap.add_argument("--fused-engram", action="store_true", help="Fuse all Ward-Engram hash tables into 1 contiguous lookup table")
     ap.add_argument("--engram-ortho", action="store_true", help="Add causal ortho_mode transition stream to Ward-Engram v2")
+    ap.add_argument("--engram-v3", action="store_true", help="Low-collision Engram v3 (d_head=8, 4x wider fused tables, drops redundant char/suffix streams)")
+    ap.add_argument("--engram-dropout", type=float, default=0.0, help="Dropout on sparse Engram lookup embeddings during training")
+    ap.add_argument("--engram-wd", type=float, default=0.0, help="Weight decay on sparse Engram hash tables")
+    ap.add_argument("--in-doc-copy", action="store_true", help="Strictly-causal in-doc dynamic n-gram copy pointer into Concept & Leaf logits (0 external index)")
     ap.add_argument("--super-mtp", type=int, default=0, help="Number of S=2,048 Super-Cluster Multi-Token Prediction heads (0=off)")
     ap.add_argument("--super-mtp-weight", type=float, default=0.15, help="Loss weight for Super-Cluster MTP auxiliary heads")
     ap.add_argument("--use-muon", action="store_true")
@@ -1213,6 +1337,9 @@ def main():
         fast_ortho_head=args.fast_ortho_head,
         fused_engram=args.fused_engram,
         engram_ortho=args.engram_ortho,
+        engram_v3=args.engram_v3,
+        engram_dropout=args.engram_dropout,
+        in_doc_copy=args.in_doc_copy,
         super_mtp=args.super_mtp,
         super_mtp_weight=args.super_mtp_weight,
     ).to(device)
@@ -1247,7 +1374,7 @@ def main():
         if n.startswith("leaf_out_u") or n.startswith("emb_tok_low") or n.startswith("emb_tok_id") or n.startswith("ortho_tok_delta"):
             adam_leaf_reg.append(p)
             continue
-        is_emb_or_head = any(k in n for k in ("emb_", "lm_head_c", "super_mtp_heads", "leaf_out_b", "canon_", "dw_w", "router", "ward_branch_emb", "prev_mode_det", "ortho_w2"))
+        is_emb_or_head = any(k in n for k in ("emb_", "lm_head_c", "super_mtp_heads", "leaf_out_b", "canon_", "dw_w", "router", "ward_branch_emb", "prev_mode_det", "ortho_w2", "copy_"))
         if args.use_muon and (p.ndim == 2 or p.ndim == 3) and (not is_emb_or_head) and min(p.shape[-2], p.shape[-1]) >= 16:
             muon_p.append(p)
         else:
@@ -1262,7 +1389,7 @@ def main():
     if adam_leaf_reg:
         adam_pgs.append({"params": adam_leaf_reg, "weight_decay": 0.05, "lr_mult": 0.5})
     if eng_tbl:
-        adam_pgs.append({"params": eng_tbl, "weight_decay": 0.0, "lr_mult": args.engram_lr_mult})
+        adam_pgs.append({"params": eng_tbl, "weight_decay": args.engram_wd, "lr_mult": args.engram_lr_mult})
 
     if args.use_muon:
         opt = MuonWithAuxAdamW(

@@ -100,7 +100,8 @@ def bench_and_audit(name: str, model: WardClusterLM, data_dir: Path, batch):
     # Verify gradients on key parameter families
     checked = {}
     for key in ("emb_concept", "lm_head_c", "emb_tok_id", "emb_tok_low", "leaf_out_u",
-                "super_mtp_heads", "ward_engram.fused_table", "ward_engram.tables", "ortho_w13", "blocks.0.moe.exp_w13"):
+                "super_mtp_heads", "ward_engram.fused_table", "ward_engram.tables", "ortho_w13",
+                "blocks.0.moe.exp_w13", "copy_c_gate", "copy_l_gate", "copy_w_tok2"):
         ps = [p for n, p in model.named_parameters() if key in n]
         if ps:
             norms = [float(p.grad.norm().item()) if p.grad is not None else -1.0 for p in ps]
@@ -153,10 +154,27 @@ def main():
     )
     ms_full, _ = bench_and_audit("v2-full All Upgrades (untied C + tied 64D + E=16/K=4 + Super-MTP-2 + Ortho-Engram)", m_v2_full, data_dir, batch)
 
+    m_v2_ngram = WardClusterLM(
+        geom, cut, extras, f4, l4, blen,
+        leaf_rank=48, tok_in_rank=32, moe_experts=16, moe_topk=4,
+        untie_concept_head=True, tie_tok_id=False,
+        drop_wsum=True, fast_ortho_head=False,
+        engram_v3=True, engram_ortho=True, engram_dropout=0.12,
+        in_doc_copy=True, super_mtp=2, super_mtp_weight=0.15, **common,
+    )
+    # Build a batch with intentional in-doc repeated bigrams so InDocCopyPointer fires non-trivially!
+    t_rep, m_rep, d_rep, p_rep = [x.clone() for x in batch]
+    t_rep[0, 12:18] = t_rep[0, 2:8]
+    m_rep[0, 12:18] = m_rep[0, 2:8]
+    t_rep[0, 44:50] = t_rep[0, 34:40]
+    m_rep[0, 44:50] = m_rep[0, 34:40]
+    ms_ng, _ = bench_and_audit("v2.2 N-Gram Upgrade (Engram-v3 d8 4x-wide + InDocCopy + untied C/leaf)", m_v2_ngram, data_dir, (t_rep, m_rep, d_rep, p_rep))
+
     print(f"\n=== SUMMARY (CPU 4L proxy, B=2, S=64) ===")
-    print(f"v1.0:    {ms_v1:.1f} ms/iter")
-    print(f"v2-fast: {ms_fast:.1f} ms/iter ({100.0*(ms_fast/ms_v1 - 1.0):+.1f}%)")
-    print(f"v2-full: {ms_full:.1f} ms/iter ({100.0*(ms_full/ms_v1 - 1.0):+.1f}%)")
+    print(f"v1.0:       {ms_v1:.1f} ms/iter")
+    print(f"v2-fast:    {ms_fast:.1f} ms/iter ({100.0*(ms_fast/ms_v1 - 1.0):+.1f}%)")
+    print(f"v2-full:    {ms_full:.1f} ms/iter ({100.0*(ms_full/ms_v1 - 1.0):+.1f}%)")
+    print(f"v2.2-ngram: {ms_ng:.1f} ms/iter ({100.0*(ms_ng/ms_v1 - 1.0):+.1f}%)")
     print("ALL V2 CPU TESTS PASSED!", flush=True)
 
 
