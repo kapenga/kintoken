@@ -142,7 +142,7 @@ static inline bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t
     bool has_sp = (data[i] == ' ');
     size_t ws = has_sp ? (i + 1) : i;
     if (ws >= len || !is_ascii_alpha(data[ws])) return false;
-    if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_')) return false;
+    if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_' || data[i - 1] == '\\')) return false;
     size_t p = ws;
     bool all_lo = true, all_up = true, title = true;
     while (p < len && is_ascii_alpha(data[p])) {

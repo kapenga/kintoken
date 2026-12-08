@@ -266,8 +266,8 @@ static bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, Wor
     bool has_sp = (data[i] == ' ');
     size_t ws = has_sp ? (i + 1) : i;
     if (ws >= len || !is_ascii_alpha(data[ws])) return false;
-    // Must not be preceded by underscore/alnum if !has_sp (so code identifiers stay raw!)
-    if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_')) return false;
+    // Must not be preceded by underscore/alnum/backslash if !has_sp (so code idents & \LaTeX macros stay intact!)
+    if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_' || data[i - 1] == '\\')) return false;
     size_t p = ws;
     bool all_lo = true, all_up = true, title = true;
     while (p < len && is_ascii_alpha(data[p])) {
@@ -408,6 +408,20 @@ int main(int argc, char** argv) {
         Token t; t.bytes.assign(sp.begin(), sp.end()); t.flags = 1;
         seen.insert(sp);
         toks.push_back(std::move(t));
+    }
+    // Inject clean syntax-pure whitespace/LaTeX/code delimiter bigrams (ZERO word gluing!)
+    const std::vector<std::string> clean_delims = {
+        "\n\n", "\r\n", "\r\n\r\n", "\n  ", "\n    ", "\n      ", "\n        ", "\n\t", "\t\t",
+        "  ", "    ", "      ", "        ",
+        ", ", ". ", ": ", "; ", "? ", "! ", " (", " [", " {", " $", " =", " +", " -", " *", " /",
+        "^{", "_{", "):", ":\n", ",\n", ";\n", "{\n", "}\n", "(\n", ")\n", "]\n", ".\n",
+        "\\{", "\\}", "\\\\", "$$", "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "**", "//", "/*", "*/", "&&", "||"
+    };
+    for (const auto& ds : clean_delims) {
+        if (seen.insert(ds).second) {
+            Token t; t.bytes.assign(ds.begin(), ds.end()); t.flags = 0;
+            toks.push_back(std::move(t));
+        }
     }
     for (const auto& rc : raw_cands) {
         // Strip any \n or \r accidentally kept by brepair line mode
