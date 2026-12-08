@@ -23,7 +23,6 @@ from pathlib import Path
 
 import numpy as np
 import scipy.sparse as sp
-from sklearn.decomposition import TruncatedSVD
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -90,6 +89,7 @@ def train_ppmi_svd(d: Path, dim: int = 128, prefix: str = "cooc64g") -> np.ndarr
         shape=(V, N_COLS), dtype=np.float32,
     )
     print(f"[PPMI-SVD] CSR shape={mat.shape} nnz={mat.nnz:,} ({time.time()-t0:.1f}s)", flush=True)
+    from sklearn.decomposition import TruncatedSVD
     svd = TruncatedSVD(n_components=dim, n_iter=7, random_state=42)
     emb = svd.fit_transform(mat).astype(np.float64)
     sv = np.maximum(svd.singular_values_, 1e-6)
@@ -633,9 +633,12 @@ def main():
                     e /= np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-8)
                     parts.append(e)
             assert len(parts) >= 2, "Need >=2 base embeddings before hybrid_ensemble"
-            cat = np.concatenate(parts, axis=1)
-            svd_h = TruncatedSVD(n_components=128, n_iter=5, random_state=42)
-            eh = svd_h.fit_transform(cat).astype(np.float32)
+            cat = np.concatenate(parts, axis=1).astype(np.float32, copy=False)
+            # Exact SVD of tall-skinny (V x D_cat) matrix via D_cat x D_cat Gram eigendecomposition (<0.5s, zero sklearn!)
+            gram = (cat.T @ cat).astype(np.float64)
+            evals, evecs = np.linalg.eigh(gram)
+            proj = evecs[:, -128:][:, ::-1].astype(np.float32)
+            eh = cat @ proj
             eh /= np.maximum(np.linalg.norm(eh, axis=1, keepdims=True), 1e-8)
             eh.tofile(args.dir / "emb_hybrid_ensemble.f32")
             print(f"[HYBRID-ENSEMBLE] fused {len(parts)} spaces -> emb_hybrid_ensemble.f32 ({eh.shape})", flush=True)
@@ -649,7 +652,9 @@ def main():
                     e = np.fromfile(args.dir / x["emb"], dtype=np.float32).reshape(-1, 128)
                     e /= np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-8)
                     p2.append(e)
-                eh2 = TruncatedSVD(n_components=128, n_iter=5, random_state=42).fit_transform(np.concatenate(p2, axis=1)).astype(np.float32)
+                cat2 = np.concatenate(p2, axis=1).astype(np.float32, copy=False)
+                _, evecs2 = np.linalg.eigh((cat2.T @ cat2).astype(np.float64))
+                eh2 = cat2 @ evecs2[:, -128:][:, ::-1].astype(np.float32)
                 eh2 /= np.maximum(np.linalg.norm(eh2, axis=1, keepdims=True), 1e-8)
                 eh2.tofile(args.dir / "emb_top2_ensemble.f32")
                 print(f"[TOP2-ENSEMBLE] fused {[x['emb'] for x in base_res[:2]]} -> emb_top2_ensemble.f32", flush=True)
