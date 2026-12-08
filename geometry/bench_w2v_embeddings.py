@@ -249,7 +249,7 @@ def train_dir_sgns_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_toks: 
 # =============================================================================
 # ALGO 4: GPU Causal 3-Gram Neural LM Output Embeddings W_out (Direct LM Geometry!)
 # =============================================================================
-def train_causal_lm_wout_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_toks: int = 32768, n_neg: int = 64) -> np.ndarray:
+def train_causal_lm_wout_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_toks: int = 32768, n_neg: int = 256) -> np.ndarray:
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     stream_path = d / "w2v_stream_toks.u32"
@@ -268,18 +268,32 @@ def train_causal_lm_wout_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_
     b_out = nn.Embedding(V, 1, device=device)
     ctx_mlp = nn.Sequential(
         nn.Linear(3 * dim, 2 * dim, bias=False),
+        nn.LayerNorm(2 * dim),
         nn.SiLU(),
         nn.Linear(2 * dim, dim, bias=False),
+        nn.LayerNorm(dim),
     ).to(device)
-    nn.init.normal_(E_in.weight, std=0.05)
-    nn.init.normal_(W_out.weight, std=0.05)
+    nn.init.normal_(E_in.weight, std=0.04)
+    nn.init.normal_(W_out.weight, std=0.04)
     nn.init.zeros_(b_out.weight)
 
-    opt = torch.optim.Adam(list(E_in.parameters()) + list(W_out.parameters()) + list(b_out.parameters()) + list(ctx_mlp.parameters()), lr=0.008)
+    params = list(E_in.parameters()) + list(W_out.parameters()) + list(b_out.parameters()) + list(ctx_mlp.parameters())
+    base_lr = 3.0e-3
+    min_lr = 2.0e-4
+    opt = torch.optim.AdamW(params, lr=base_lr, weight_decay=1e-4)
     rng = np.random.default_rng(43)
 
     print(f"[CAUSAL-LM-WOUT] V={V:,} stream_toks={N_T:,} steps={steps} batch={batch_toks} K_neg={n_neg} device={device}", flush=True)
     for st in range(1, steps + 1):
+        # Cosine LR schedule + warmup prevents bf16 logit explosion!
+        if st <= 300:
+            lr_now = base_lr * (st / 300.0)
+        else:
+            prog = (st - 300) / max(1, steps - 300)
+            lr_now = min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * prog))
+        for pg in opt.param_groups:
+            pg["lr"] = lr_now
+
         starts = rng.integers(3, N_T - 1, size=batch_toks)
         p1 = torch.from_numpy(np.asarray(toks_mm[starts - 1], dtype=np.int64)).to(device)
         p2 = torch.from_numpy(np.asarray(toks_mm[starts - 2], dtype=np.int64)).to(device)
@@ -298,9 +312,10 @@ def train_causal_lm_wout_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_
             logits = torch.cat([pos_lg.unsqueeze(1), neg_lg], dim=1)
             loss = F.cross_entropy(logits, torch.zeros(batch_toks, dtype=torch.long, device=device))
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         if st in (1, 1000, 3000, 6000, 9000, steps):
-            print(f"  [CAUSAL-LM step {st:5d}/{steps}] loss={loss.item():.4f} ({time.time()-t0:.1f}s)", flush=True)
+            print(f"  [CAUSAL-LM step {st:5d}/{steps}] lr={lr_now:.5f} loss={loss.item():.4f} ({time.time()-t0:.1f}s)", flush=True)
 
     # Extract W_out (exact autoregressive output geometry!)
     wo = W_out.weight.detach().float().cpu().numpy()
@@ -603,6 +618,8 @@ def main():
     ap.add_argument("--glove-epochs", type=int, default=10)
     ap.add_argument("--glove-min-val", type=int, default=5)
     ap.add_argument("--skip-existing", action="store_true")
+    ap.add_argument("--retrain-causal", action="store_true")
+    ap.add_argument("--sweep-nsing", type=str, default="")
     args = ap.parse_args()
 
     algos = [a.strip() for a in args.algos.split(",") if a.strip()]
@@ -621,7 +638,7 @@ def main():
                 train_dir_sgns_gpu(args.dir, steps=args.steps)
             r = build_and_eval_cut(args.dir, "emb_dir_sgns.f32", "cut_64k_dir_sgns.pt", args.C, args.max_k, args.n_sing)
         elif a == "causal_lm_wout":
-            if not (args.skip_existing and (args.dir / "emb_causal_lm_wout.f32").exists()):
+            if args.retrain_causal or not (args.skip_existing and (args.dir / "emb_causal_lm_wout.f32").exists()):
                 train_causal_lm_wout_gpu(args.dir, steps=args.steps)
             r = build_and_eval_cut(args.dir, "emb_causal_lm_wout.f32", "cut_64k_causal_lm_wout.pt", args.C, args.max_k, args.n_sing)
         elif a == "hybrid_ensemble":
@@ -674,6 +691,20 @@ def main():
             f"| O0_det={r['o0_det']:.5f} | sing={r['sing_mass']:.2f}% | med_cos={r['med_cos']:.4f}",
             flush=True,
         )
+
+    if args.sweep_nsing and results_sorted:
+        win_emb = results_sorted[0]["emb"]
+        ns_list = [int(x) for x in args.sweep_nsing.split(",") if x.strip()]
+        print(f"\n================ n_sing SWEEP ON WINNER ({win_emb}) ================", flush=True)
+        sw_res = []
+        for ns in ns_list:
+            cut_fn = f"cut_64k_winner_ns{ns}.pt"
+            sr = build_and_eval_cut(args.dir, win_emb, cut_fn, args.C, args.max_k, ns)
+            sr["n_sing"] = ns
+            sw_res.append(sr)
+        sw_sorted = sorted(sw_res, key=lambda x: x["o1_tot"])
+        (args.dir / "w2v_nsing_sweep.json").write_text(json.dumps(sw_sorted, indent=2), encoding="utf-8")
+        print(f"\n[BEST n_sing] {sw_sorted[0]}", flush=True)
 
 
 if __name__ == "__main__":
