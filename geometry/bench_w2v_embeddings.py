@@ -28,6 +28,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "model"))
 from utils import load_brt_bytes_u32, compute_leaf_ortho8
 
@@ -103,7 +104,7 @@ def train_ppmi_svd(d: Path, dim: int = 128, prefix: str = "cooc64g") -> np.ndarr
 # =============================================================================
 # ALGO 2: GPU Weighted Log-Bilinear GloVe on Exact 64 GB Co-Occurrences
 # =============================================================================
-def train_glove_gpu(d: Path, dim: int = 128, epochs: int = 16, batch_edges: int = 2_000_000, prefix: str = "cooc64g") -> np.ndarray:
+def train_glove_gpu(d: Path, dim: int = 128, epochs: int = 10, batch_edges: int = 4_000_000, min_val: int = 5, prefix: str = "cooc64g") -> np.ndarray:
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     indptr = np.fromfile(d / f"{prefix}_indptr.u64", dtype=np.uint64)
@@ -114,8 +115,8 @@ def train_glove_gpu(d: Path, dim: int = 128, epochs: int = 16, batch_edges: int 
     K_ANC = N_COLS // 4
 
     rows_np = np.repeat(np.arange(V, dtype=np.int32), np.diff(indptr).astype(np.int64))
-    # Keep count >= 2 edges to keep GPU memory tight and drop pure noise
-    keep = vals_np >= 2
+    # Keep high-signal edges (count >= min_val) to drop low-count noise and train fast on GPU
+    keep = vals_np >= min_val
     rows_np = rows_np[keep]
     cols_np = cols_np[keep].astype(np.int32)
     vals_f = vals_np[keep].astype(np.float32)
@@ -124,7 +125,15 @@ def train_glove_gpu(d: Path, dim: int = 128, epochs: int = 16, batch_edges: int 
     w_edge = np.minimum(1.0, np.power(vals_f / 100.0, 0.75)) * blk_w[cols_np // K_ANC]
     log_x = np.log(vals_f)
     N_E = len(rows_np)
-    print(f"[GLOVE-GPU] V={V:,} N_COLS={N_COLS:,} edges(>=2)={N_E:,} device={device} ({time.time()-t0:.1f}s)", flush=True)
+    # One-time global shuffle so per-epoch block order shuffle has zero O(N_E) random gather overhead!
+    rng = np.random.default_rng(42)
+    perm0 = rng.permutation(N_E)
+    rows_np = np.ascontiguousarray(rows_np[perm0])
+    cols_np = np.ascontiguousarray(cols_np[perm0])
+    w_edge = np.ascontiguousarray(w_edge[perm0])
+    log_x = np.ascontiguousarray(log_x[perm0])
+    del perm0, keep, vals_np, vals_f
+    print(f"[GLOVE-GPU] V={V:,} N_COLS={N_COLS:,} edges(>={min_val})={N_E:,} device={device} ({time.time()-t0:.1f}s)", flush=True)
 
     W = nn.Embedding(V, dim, device=device)
     C = nn.Embedding(N_COLS, dim, device=device)
@@ -136,18 +145,18 @@ def train_glove_gpu(d: Path, dim: int = 128, epochs: int = 16, batch_edges: int 
     nn.init.zeros_(bc.weight)
 
     opt = torch.optim.Adam([W.weight, C.weight, bw.weight, bc.weight], lr=0.025)
-    rng = np.random.default_rng(42)
+    starts = list(range(0, N_E, batch_edges))
 
     for ep in range(1, epochs + 1):
-        perm = rng.permutation(N_E)
+        rng.shuffle(starts)
         tot_loss = 0.0
         n_b = 0
-        for s0 in range(0, N_E, batch_edges):
-            idx = perm[s0:s0 + batch_edges]
-            ri = torch.from_numpy(rows_np[idx]).to(device, dtype=torch.long)
-            ci = torch.from_numpy(cols_np[idx]).to(device, dtype=torch.long)
-            wi = torch.from_numpy(w_edge[idx]).to(device)
-            lx = torch.from_numpy(log_x[idx]).to(device)
+        for s0 in starts:
+            s1 = min(N_E, s0 + batch_edges)
+            ri = torch.from_numpy(rows_np[s0:s1]).to(device, dtype=torch.long, non_blocking=True)
+            ci = torch.from_numpy(cols_np[s0:s1]).to(device, dtype=torch.long, non_blocking=True)
+            wi = torch.from_numpy(w_edge[s0:s1]).to(device, non_blocking=True)
+            lx = torch.from_numpy(log_x[s0:s1]).to(device, non_blocking=True)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
@@ -158,7 +167,7 @@ def train_glove_gpu(d: Path, dim: int = 128, epochs: int = 16, batch_edges: int 
             opt.step()
             tot_loss += float(loss.item())
             n_b += 1
-        if ep in (1, 4, 8, 12, epochs):
+        if ep in (1, 3, 5, 8, epochs):
             print(f"  [GLOVE ep {ep:2d}/{epochs}] loss={tot_loss/max(n_b,1):.5f} ({time.time()-t0:.1f}s)", flush=True)
 
     emb = W.weight.detach().float().cpu().numpy()
@@ -175,7 +184,8 @@ def train_glove_gpu(d: Path, dim: int = 128, epochs: int = 16, batch_edges: int 
 def train_dir_sgns_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_toks: int = 65536, n_neg: int = 6) -> np.ndarray:
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    toks_mm = np.memmap(d / "w2v_stream_toks.u32", dtype=np.uint32, mode="r")
+    stream_path = d / "w2v_stream_toks.u32"
+    toks_mm = np.fromfile(stream_path, dtype=np.uint32) if stream_path.stat().st_size <= 10 * 1024**3 else np.memmap(stream_path, dtype=np.uint32, mode="r")
     freq = np.fromfile(d / "freq_64gb.u64", dtype=np.uint64).astype(np.float64)
     V = len(freq)
     N_T = len(toks_mm)
@@ -242,7 +252,8 @@ def train_dir_sgns_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_toks: 
 def train_causal_lm_wout_gpu(d: Path, dim: int = 128, steps: int = 12000, batch_toks: int = 32768, n_neg: int = 64) -> np.ndarray:
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    toks_mm = np.memmap(d / "w2v_stream_toks.u32", dtype=np.uint32, mode="r")
+    stream_path = d / "w2v_stream_toks.u32"
+    toks_mm = np.fromfile(stream_path, dtype=np.uint32) if stream_path.stat().st_size <= 10 * 1024**3 else np.memmap(stream_path, dtype=np.uint32, mode="r")
     freq = np.fromfile(d / "freq_64gb.u64", dtype=np.uint64).astype(np.float64)
     V = len(freq)
     N_T = len(toks_mm)
@@ -472,7 +483,7 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
             leaf_log_prior[tid] = float(math.log((freq_tr[tid] + 0.5) / tot_c))
             leaf_sub_depth[tid] = 0 if k_c == 1 else max(1, int(math.ceil(math.log2(k_c))))
 
-    # Embedding-agnostic dev audit: O0_det_bpb + O1_leaf_bpb (conditional on prev concept & exact prev tok!)
+    # Embedding-agnostic dev audit: O0_det + balanced 5-domain O1_concept + O1_leaf = O1_TOTAL!
     dev_id = np.fromfile(d / "dev_sym_id.u32", dtype=np.uint32)
     dev_sb = np.fromfile(d / "dev_sym_bytes.u8", dtype=np.uint8)
     dev_bytes = float(dev_sb.astype(np.int64).sum())
@@ -480,35 +491,60 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
     o0_det_bpb = float((-leaf_log_prior[dev_id]).sum() * inv_ln2 / dev_bytes)
     sing_mass = 100.0 * float((cluster_size[l2c_final[dev_id]] == 1).mean())
 
-    # Exact O1 within-cluster predictability on train3gb -> dev (how well prev token v_{t-1} predicts leaf v_t inside concept c_t!)
+    # Balanced 5-domain scan (16M tokens per domain = 80M tokens across math/arxiv/code/reasoning/english!)
     tr_id = np.memmap(d / "train3gb_toks.u32", dtype=np.uint32, mode="r")
-    # Build bigram counts only for pairs (v_{t-1}, c_t) that actually occur in dev (fast & exact!)
-    dev_c = l2c_final[dev_id]
-    dev_mul_idx = np.where((cluster_size[dev_c] > 1) & (np.arange(len(dev_id)) > 0))[0]
-    need_ctx = set(zip(dev_id[dev_mul_idx - 1].tolist(), dev_c[dev_mul_idx].tolist()))
-    # Scan first 60M tokens of train3gb for exact smoothed bigram P(v_t | c_t, v_{t-1})
-    N_SCAN = min(len(tr_id) - 1, 60_000_000)
-    tr_sub = np.asarray(tr_id[:N_SCAN + 1], dtype=np.int64)
+    N_TR = len(tr_id)
+    slices = []
+    per_seg = min(16_000_000, N_TR // 5)
+    for seg in range(5):
+        s0 = (seg * N_TR) // 5
+        slices.append(np.asarray(tr_id[s0:s0 + per_seg], dtype=np.int64))
+    tr_sub = np.concatenate(slices)
     tr_c = l2c_final[tr_sub]
-    ctx_tot = defaultdict(int)
-    ctx_hit = defaultdict(int)
+
+    # 1) Vectorized O1 Concept Bigram BPB: H(c_t | c_{t-1}) smoothed toward O0 concept prior (alpha=8.0)
+    dev_c = l2c_final[dev_id].astype(np.uint64)
+    c_freq = np.zeros(C_obs, dtype=np.float64)
+    np.add.at(c_freq, l2c_final, freq_tr)
+    c_p0 = (c_freq + 0.5) / (c_freq.sum() + 0.5 * C_obs)
+    tr_c64 = tr_c.astype(np.uint64)
+    c_prev_cnt = np.bincount(tr_c[:-1], minlength=C_obs)
+    dev_cpairs = (dev_c[:-1] << np.uint64(20)) | dev_c[1:]
+    uniq_cp = np.unique(dev_cpairs)
+    tr_cpairs = (tr_c64[:-1] << np.uint64(20)) | tr_c64[1:]
+    pos_cp = np.searchsorted(uniq_cp, tr_cpairs)
+    hit_cp = (pos_cp < len(uniq_cp)) & (uniq_cp[np.minimum(pos_cp, len(uniq_cp) - 1)] == tr_cpairs)
+    cp_counts = np.bincount(pos_cp[hit_cp], minlength=len(uniq_cp))
+    dev_cp_pos = np.searchsorted(uniq_cp, dev_cpairs)
+    dev_cp_hit = cp_counts[dev_cp_pos].astype(np.float64)
+    dev_cp_tot = c_prev_cnt[dev_c[:-1]].astype(np.float64)
+    p_c = (dev_cp_hit + 8.0 * c_p0[dev_c[1:]]) / (dev_cp_tot + 8.0)
+    o1_c_bits = float(-math.log2(max(float(c_p0[dev_c[0]]), 1e-12)) + (-np.log2(np.maximum(p_c, 1e-12))).sum())
+    o1_concept_bpb = o1_c_bits / dev_bytes
+
+    # 2) Vectorized O1 Within-Cluster Leaf Bigram BPB: H(v_t | c_t, v_{t-1}) smoothed toward O0 leaf prior (alpha=8.0)
+    dev_mul_idx = np.where((cluster_size[dev_c] > 1) & (np.arange(len(dev_id)) > 0))[0]
+    dev_ctx_k = (dev_id[dev_mul_idx - 1].astype(np.uint64) << np.uint64(20)) | dev_c[dev_mul_idx]
+    dev_hit_k = (dev_id[dev_mul_idx - 1].astype(np.uint64) << np.uint64(20)) | dev_id[dev_mul_idx].astype(np.uint64)
+    uniq_ctx = np.unique(dev_ctx_k)
+    uniq_hit = np.unique(dev_hit_k)
     mul_tr = np.where(cluster_size[tr_c[1:]] > 1)[0] + 1
-    p_arr = tr_sub[mul_tr - 1]; c_arr = tr_c[mul_tr]; v_arr = tr_sub[mul_tr]
-    for p_v, c_v, t_v in zip(p_arr.tolist(), c_arr.tolist(), v_arr.tolist()):
-        key = (p_v, c_v)
-        if key in need_ctx:
-            ctx_tot[key] += 1
-            ctx_hit[(p_v, t_v)] += 1
-    # Interpolated Kneser-Ney / Dirichlet smoothed O1 leaf BPB (alpha = 2.0 toward exact O0 leaf prior)
-    o1_leaf_bits = 0.0
-    for idx_d in dev_mul_idx:
-        p_v = int(dev_id[idx_d - 1]); t_v = int(dev_id[idx_d]); c_v = int(dev_c[idx_d])
-        p0 = math.exp(float(leaf_log_prior[t_v]))
-        tot_k = ctx_tot.get((p_v, c_v), 0)
-        hit_k = ctx_hit.get((p_v, t_v), 0)
-        p1 = (hit_k + 2.0 * p0) / (tot_k + 2.0)
-        o1_leaf_bits += -math.log2(max(p1, 1e-12))
+    tr_pv64 = tr_sub[mul_tr - 1].astype(np.uint64)
+    tr_ctx_k = (tr_pv64 << np.uint64(20)) | tr_c64[mul_tr]
+    pos_ctx = np.searchsorted(uniq_ctx, tr_ctx_k)
+    m_ctx = (pos_ctx < len(uniq_ctx)) & (uniq_ctx[np.minimum(pos_ctx, len(uniq_ctx) - 1)] == tr_ctx_k)
+    ctx_counts = np.bincount(pos_ctx[m_ctx], minlength=len(uniq_ctx))
+    tr_hit_k = (tr_pv64[m_ctx] << np.uint64(20)) | tr_sub[mul_tr[m_ctx]].astype(np.uint64)
+    pos_hit = np.searchsorted(uniq_hit, tr_hit_k)
+    m_hit = (pos_hit < len(uniq_hit)) & (uniq_hit[np.minimum(pos_hit, len(uniq_hit) - 1)] == tr_hit_k)
+    hit_counts = np.bincount(pos_hit[m_hit], minlength=len(uniq_hit))
+    d_tot = ctx_counts[np.searchsorted(uniq_ctx, dev_ctx_k)].astype(np.float64)
+    d_hit = hit_counts[np.searchsorted(uniq_hit, dev_hit_k)].astype(np.float64)
+    p0_d = np.exp(leaf_log_prior[dev_id[dev_mul_idx]].astype(np.float64))
+    p1_d = (d_hit + 8.0 * p0_d) / (d_tot + 8.0)
+    o1_leaf_bits = float((-np.log2(np.maximum(p1_d, 1e-12))).sum())
     o1_det_bpb = o1_leaf_bits / dev_bytes
+    o1_tot_bpb = o1_concept_bpb + o1_det_bpb
 
     # Within-cluster cosine in own space
     cents_fin = np.zeros((C_obs, emb.shape[1]), dtype=np.float32)
@@ -537,40 +573,56 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
             "leaf_train_cnt": torch.from_numpy(freq_tr.astype(np.float32)),
         }, d / f"extras_{Path(emb_name).stem}.pt")
 
+    # Print 1 sample multi-member concept from each key STEM class (word, phrase, LaTeX, code-ident)!
+    cls_names = {0: "word", 1: "phrase", 3: "LaTeX", 4: "code"}
     print(
-        f"[AUDIT {emb_name:22s}] C={C_obs:,} maxK={max_k_obs:2d} S={s_off:,} | sing_mass={sing_mass:.2f}% "
-        f"| O0_det={o0_det_bpb:.5f} | O1_det={o1_det_bpb:.5f} (crushed {100*(1-o1_det_bpb/o0_det_bpb):.1f}%) "
+        f"[AUDIT {emb_name:22s}] C={C_obs:,} maxK={max_k_obs:2d} S={s_off:,} | sing={sing_mass:.2f}% "
+        f"| O0_det={o0_det_bpb:.5f} | O1_TOTAL={o1_tot_bpb:.5f} (c={o1_concept_bpb:.5f} + l={o1_det_bpb:.5f}) "
         f"| med_cos={med_cos:.4f} | {time.time()-t0:.1f}s",
         flush=True,
     )
-    return {"emb": emb_name, "o0_det": o0_det_bpb, "o1_det": o1_det_bpb, "sing_mass": sing_mass, "med_cos": med_cos}
+    for g_show, g_lbl in cls_names.items():
+        for cid in range(C_obs):
+            kc = int(cluster_size[cid])
+            if 5 <= kc <= 14 and int(tcls[int(cluster_members[cid, 0])]) == g_show:
+                mems = [raw_bytes[int(cluster_members[cid, j])].decode("utf-8", "replace") for j in range(min(7, kc))]
+                print(f"    [{g_lbl:6s}] C#{cid} (K={kc}): {mems}", flush=True)
+                break
+    return {"emb": emb_name, "cut": out_cut, "o0_det": o0_det_bpb, "o1_c": o1_concept_bpb, "o1_det": o1_det_bpb, "o1_tot": o1_tot_bpb, "sing_mass": sing_mass, "med_cos": med_cos}
 
 
 def main():
+    import json
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", type=Path, required=True)
-    ap.add_argument("--algos", type=str, default="ppmi_svd,glove,dir_sgns,causal_lm_wout")
+    ap.add_argument("--algos", type=str, default="ppmi_svd,glove,dir_sgns,causal_lm_wout,hybrid_ensemble")
     ap.add_argument("--C", type=int, default=65536)
     ap.add_argument("--max-k", type=int, default=64)
     ap.add_argument("--n-sing", type=int, default=24000)
     ap.add_argument("--steps", type=int, default=12000)
-    ap.add_argument("--glove-epochs", type=int, default=16)
+    ap.add_argument("--glove-epochs", type=int, default=10)
+    ap.add_argument("--glove-min-val", type=int, default=5)
+    ap.add_argument("--skip-existing", action="store_true")
     args = ap.parse_args()
 
     algos = [a.strip() for a in args.algos.split(",") if a.strip()]
     results = []
     for a in algos:
         if a == "ppmi_svd":
-            train_ppmi_svd(args.dir)
+            if not (args.dir / "emb_ppmi_svd.f32").exists():
+                train_ppmi_svd(args.dir)
             r = build_and_eval_cut(args.dir, "emb_ppmi_svd.f32", "cut_64k_ppmi_svd.pt", args.C, args.max_k, args.n_sing)
         elif a == "glove":
-            train_glove_gpu(args.dir, epochs=args.glove_epochs)
+            if not (args.skip_existing and (args.dir / "emb_glove.f32").exists()):
+                train_glove_gpu(args.dir, epochs=args.glove_epochs, min_val=args.glove_min_val)
             r = build_and_eval_cut(args.dir, "emb_glove.f32", "cut_64k_glove.pt", args.C, args.max_k, args.n_sing)
         elif a == "dir_sgns":
-            train_dir_sgns_gpu(args.dir, steps=args.steps)
+            if not (args.skip_existing and (args.dir / "emb_dir_sgns.f32").exists()):
+                train_dir_sgns_gpu(args.dir, steps=args.steps)
             r = build_and_eval_cut(args.dir, "emb_dir_sgns.f32", "cut_64k_dir_sgns.pt", args.C, args.max_k, args.n_sing)
         elif a == "causal_lm_wout":
-            train_causal_lm_wout_gpu(args.dir, steps=args.steps)
+            if not (args.skip_existing and (args.dir / "emb_causal_lm_wout.f32").exists()):
+                train_causal_lm_wout_gpu(args.dir, steps=args.steps)
             r = build_and_eval_cut(args.dir, "emb_causal_lm_wout.f32", "cut_64k_causal_lm_wout.pt", args.C, args.max_k, args.n_sing)
         elif a == "hybrid_ensemble":
             parts = []
@@ -588,13 +640,35 @@ def main():
             eh.tofile(args.dir / "emb_hybrid_ensemble.f32")
             print(f"[HYBRID-ENSEMBLE] fused {len(parts)} spaces -> emb_hybrid_ensemble.f32 ({eh.shape})", flush=True)
             r = build_and_eval_cut(args.dir, "emb_hybrid_ensemble.f32", "cut_64k_hybrid_ensemble.pt", args.C, args.max_k, args.n_sing)
+            results.append(r)
+            # Also fuse the top-2 base embeddings by O1_TOTAL so a weaker algo never dilutes the top 2!
+            base_res = sorted([x for x in results if x["emb"] != "emb_hybrid_ensemble.f32"], key=lambda x: x["o1_tot"])
+            if len(base_res) >= 2:
+                p2 = []
+                for x in base_res[:2]:
+                    e = np.fromfile(args.dir / x["emb"], dtype=np.float32).reshape(-1, 128)
+                    e /= np.maximum(np.linalg.norm(e, axis=1, keepdims=True), 1e-8)
+                    p2.append(e)
+                eh2 = TruncatedSVD(n_components=128, n_iter=5, random_state=42).fit_transform(np.concatenate(p2, axis=1)).astype(np.float32)
+                eh2 /= np.maximum(np.linalg.norm(eh2, axis=1, keepdims=True), 1e-8)
+                eh2.tofile(args.dir / "emb_top2_ensemble.f32")
+                print(f"[TOP2-ENSEMBLE] fused {[x['emb'] for x in base_res[:2]]} -> emb_top2_ensemble.f32", flush=True)
+                r2 = build_and_eval_cut(args.dir, "emb_top2_ensemble.f32", "cut_64k_top2_ensemble.pt", args.C, args.max_k, args.n_sing)
+                results.append(r2)
+            continue
         else:
             raise ValueError(f"Unknown algo: {a}")
         results.append(r)
 
-    print("\n================ 4-WAY W2V EMBEDDING SHOWDOWN SUMMARY (512K -> 64K) ================", flush=True)
-    for r in sorted(results, key=lambda x: x["o1_det"]):
-        print(f"  {r['emb']:24s} | O0_det={r['o0_det']:.5f} | O1_det={r['o1_det']:.5f} | sing={r['sing_mass']:.2f}% | med_cos={r['med_cos']:.4f}", flush=True)
+    results_sorted = sorted(results, key=lambda x: x["o1_tot"])
+    (args.dir / "w2v_showdown_results.json").write_text(json.dumps(results_sorted, indent=2), encoding="utf-8")
+    print("\n================ 6-WAY W2V EMBEDDING SHOWDOWN SUMMARY (448K -> 64K) ================", flush=True)
+    for r in results_sorted:
+        print(
+            f"  {r['emb']:24s} | O1_TOTAL={r['o1_tot']:.5f} (c={r['o1_c']:.5f} + l={r['o1_det']:.5f}) "
+            f"| O0_det={r['o0_det']:.5f} | sing={r['sing_mass']:.2f}% | med_cos={r['med_cos']:.4f}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
