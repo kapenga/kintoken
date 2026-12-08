@@ -1017,7 +1017,7 @@ class WardClusterLM(nn.Module):
             alpha_c_flat = None; past_c_flat = None; score_flat = None
         loss_c = torch.zeros((), device=toks.device, dtype=torch.float32)
         chunk_sz = max(128, min(1024, (32768 * 1024) // max(self.C, 1)))
-        use_ckpt_ce = (self.C > 65536) and torch.is_grad_enabled()
+        use_ckpt_ce = (self.C >= 65536) and torch.is_grad_enabled()
 
         def _ce_chunk(h_sub, w_sub, c_sub, a_sub, p_sub, s_sub):
             lg = F.linear(h_sub, w_sub).float()
@@ -1134,7 +1134,7 @@ def verify_zero_leak_cpu(model: WardClusterLM, data_dir: Path, device):
 
 
 @torch.no_grad()
-def eval_dev_exact(model: WardClusterLM, data_dir: Path, device):
+def eval_dev_exact(model: WardClusterLM, data_dir: Path, device, domain_names=None):
     t0 = time.time()
     model.eval()
     if device.type == "cuda":
@@ -1144,7 +1144,8 @@ def eval_dev_exact(model: WardClusterLM, data_dir: Path, device):
     sb = np.fromfile(data_dir / "dev_sym_bytes.u8", dtype=np.uint8)
     dsym = np.fromfile(data_dir / "dev_doc_sym_offs.u64", dtype=np.uint64)
     dlang = np.fromfile(data_dir / "dev_doc_lang.u8", dtype=np.uint8)
-    assert int(sb.astype(np.int64).sum()) == 10003047
+    assert int(sb.astype(np.int64).sum()) >= 1_000_000
+    dnames = list(domain_names) if domain_names else list(LANG_NAMES)
 
     inv_ln2 = 1.0 / math.log(2.0)
     lang_bits = np.zeros(5, dtype=np.float64)
@@ -1199,7 +1200,7 @@ def eval_dev_exact(model: WardClusterLM, data_dir: Path, device):
             lang_bits[lg] += (bits_c + bits_d + bits_m)
 
     tot_bytes = float(lang_bytes.sum())
-    per_lang = {LANG_NAMES[k]: float(lang_bits[k] / lang_bytes[k]) for k in range(5)}
+    per_lang = {dnames[k]: float(lang_bits[k] / lang_bytes[k]) for k in range(len(dnames)) if lang_bytes[k] > 0}
     model.train()
     return float(lang_bits.sum()) / tot_bytes, per_lang, tot_c_bits / tot_bytes, tot_d_bits / tot_bytes, tot_m_bits / tot_bytes, time.time() - t0
 
@@ -1316,6 +1317,7 @@ def main():
     ap.add_argument("--eval-steps", type=str, default="906,1812,2265")
     ap.add_argument("--log-every", type=int, default=150)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--domain-names", type=str, default=",".join(LANG_NAMES))
     args = ap.parse_args()
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1469,7 +1471,8 @@ def main():
                     t_log = time.time(); steps_log = 0; loss_acc = 0.0; loss_cnt = 0
 
                 if step in eval_set:
-                    bpb, pl, cb, db, mb, esec = eval_dev_exact(model, args.data_dir, device)
+                    dnames = [x.strip() for x in args.domain_names.split(",") if x.strip()]
+                    bpb, pl, cb, db, mb, esec = eval_dev_exact(model, args.data_dir, device, domain_names=dnames)
                     if bpb < best_bpb:
                         best_bpb = bpb
                         torch.save({"model": model.state_dict(), "bpb": bpb, "step": step, "args": vars(args)},
