@@ -304,8 +304,11 @@ static void encode_sci_factorized(
         WordInfo w0;
         if (scan_clean_ascii_word(data, len, i, w0)) {
             size_t w0_len = w0.we - w0.ws;
-            bool w0_clean_case = w0.all_lo || w0.title || (w0.all_up && w0_len >= 2);
-            if (w0_clean_case && (w0_len >= 2 || (w0.all_lo && w0.has_sp))) {
+            bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=');
+            // Only intercept words that ACTUALLY need Option-B folding (Title, ALLCAPS, or non-code NoSp lowercase);
+            // already-canonical " lowercase" runs & code expressions flow unbroken through global Viterbi!
+            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs);
+            if (needs_ortho) {
                 // Greedily extend a clean multi-word clause:
                 //   - If w0 is lower or Title: can extend with following " lowercase" words!
                 //   - If w0 is ALLCAPS: can extend ONLY with following " ALLCAPS" words!

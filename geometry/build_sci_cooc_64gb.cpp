@@ -174,8 +174,9 @@ static void encode_sci_ids_only(
         WordInfo w0;
         if (scan_clean_ascii_word(data, len, i, w0)) {
             size_t w0_len = w0.we - w0.ws;
-            bool w0_clean = w0.all_lo || w0.title || (w0.all_up && w0_len >= 2);
-            if (w0_clean && (w0_len >= 2 || (w0.all_lo && w0.has_sp))) {
+            bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=');
+            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs);
+            if (needs_ortho) {
                 bool is_caps_run = w0.all_up && (w0_len >= 2);
                 size_t run_end = w0.we;
                 sc.canon.clear(); sc.canon.push_back(' ');
