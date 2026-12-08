@@ -28,7 +28,27 @@ nohup python -u scripts/download_science_corpus.py \
 python scripts/download_science_corpus.py --root /data/kintoken-sci --stage all --verify
 ```
 
-## 3. Safe `4× H200` Isolation & ~80% Power-Capping (Shared 8×H200 Host)
+## 3. Build Exact Cross-Platform C++20 Tokenizer & 64GB Co-Occurrence Tools (Verified Linux `g++`)
+```bash
+mkdir -p bin
+g++ -O3 -std=c++20 -pthread tokenizer/preproc_sci_multiword.cpp -o bin/preproc_sci_multiword
+g++ -O3 -std=c++20 -fopenmp -pthread tokenizer/build_sci_orthofactor.cpp -o bin/build_sci_orthofactor
+g++ -O3 -std=c++20 -fopenmp -pthread geometry/build_sci_cooc_64gb.cpp -o bin/build_sci_cooc_64gb
+```
+
+## 4. Build Exact 5-Domain STEM Splits + 448K->64K Multi-Word Tokenizer + Hybrid W2V Grouping
+```bash
+# A) Zero-overlap blake2b%200 5-domain splits (64 GB train + 3 GB bench + 10 MB dev):
+python -u scripts/build_sci_corpus_splits.py --src /data/kintoken-sci --dst /data/sci_64gb_v1
+
+# B) Build 6-way W2V embedding showdown & winning Hybrid Ensemble (PPMI-SVD + GloVe + Dir-SGNS + Causal-LM W_out):
+python -u geometry/bench_w2v_embeddings.py \
+  --dir /data/showdown/sci448k \
+  --algos ppmi_svd,glove,dir_sgns,causal_lm_wout,hybrid_ensemble \
+  --C 65536 --max-k 64 --n-sing 16000 --steps 12000 --glove-epochs 10
+```
+
+## 5. Safe `4× H200` Isolation & ~80% Power-Capping (Shared 8×H200 Host)
 When sharing an `8× H200` node with a live `4× H200` inference cluster on GPUs `0–3`:
 ```bash
 # Strictly isolate training to GPUs 4,5,6,7
