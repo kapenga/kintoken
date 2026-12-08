@@ -247,7 +247,7 @@ struct FastTrie {
 
 struct Scratch {
     std::vector<uint8_t> canon;
-    std::vector<uint32_t> sub_out, pp, pt;
+    std::vector<uint32_t> sub_out, raw_out, pp, pt;
     std::vector<float> dp;
 };
 
@@ -294,8 +294,8 @@ static void encode_sci_factorized(
 
     auto flush_raw = [&](size_t raw_end) {
         if (raw_end > raw_start) {
-            trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.sub_out, sc.dp, sc.pp, sc.pt);
-            for (uint32_t sym : sc.sub_out) { ids_out.push_back(sym); modes_out.push_back(0); }
+            trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
+            for (uint32_t sym : sc.raw_out) { ids_out.push_back(sym); modes_out.push_back(0); }
         }
     };
 
@@ -415,6 +415,17 @@ int main(int argc, char** argv) {
         b.reserve(rc.bytes.size());
         for (uint8_t c : rc.bytes) if (c != '\n' && c != '\r' && c != '\0') b.push_back(c);
         if (b.size() < 2 || b.size() > 32) continue;
+        // Convert trailing-space pure-lowercase English phrases ("of the ", " the cost ") into clean leading-space canonical form (" of the", " the cost")!
+        bool all_sp_tok = std::all_of(b.begin(), b.end(), [](uint8_t c){ return c == ' '; });
+        if (!all_sp_tok && b.back() == ' ') {
+            bool pure_lo_sp = true;
+            for (uint8_t c : b) if (!(is_ascii_lo(c) || c == ' ')) { pure_lo_sp = false; break; }
+            if (pure_lo_sp) {
+                while (!b.empty() && b.back() == ' ') b.pop_back();
+                if (!b.empty() && b[0] != ' ') b.insert(b.begin(), ' ');
+                if (b.size() < 2 || b.size() > 32) continue;
+            }
+        }
         // Strict single-digit rule: forbid pure-digit or leading-digit multi-char tokens ("12", " 2024", "3.14")
         bool all_dig_sp = true;
         for (uint8_t c : b) if (!(is_ascii_digit(c) || c == ' ')) all_dig_sp = false;

@@ -132,7 +132,7 @@ struct FastTrie {
 
 struct Scratch {
     std::vector<uint8_t> canon;
-    std::vector<uint32_t> sub_out, pp, pt;
+    std::vector<uint32_t> sub_out, raw_out, pp, pt;
     std::vector<float> dp;
 };
 
@@ -165,8 +165,8 @@ static void encode_sci_ids_only(
     size_t raw_start = 0;
     auto flush_raw = [&](size_t raw_end) {
         if (raw_end > raw_start) {
-            trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.sub_out, sc.dp, sc.pp, sc.pt);
-            ids_out.insert(ids_out.end(), sc.sub_out.begin(), sc.sub_out.end());
+            trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
+            ids_out.insert(ids_out.end(), sc.raw_out.begin(), sc.raw_out.end());
         }
     };
     size_t i = 0;
