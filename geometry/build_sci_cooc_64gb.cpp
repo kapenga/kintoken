@@ -138,21 +138,43 @@ struct Scratch {
 
 struct WordInfo { size_t start, ws, we; bool has_sp, all_lo, all_up, title; };
 
-static inline bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, WordInfo& w) {
+static inline bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, WordInfo& w, bool boundary_pure) {
     bool has_sp = (data[i] == ' ');
     size_t ws = has_sp ? (i + 1) : i;
     if (ws >= len || !is_ascii_alpha(data[ws])) return false;
-    if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_' || data[i - 1] == '\\')) return false;
-    size_t p = ws;
-    bool all_lo = true, all_up = true, title = true;
-    while (p < len && is_ascii_alpha(data[p])) {
-        uint8_t ch = data[p];
-        bool up = is_ascii_up(ch);
-        if (up) all_lo = false; else all_up = false;
-        if (p == ws) { if (!up) title = false; } else { if (up) title = false; }
-        p++;
+    if (!boundary_pure) {
+        if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_' || data[i - 1] == '\\')) return false;
+        size_t p = ws;
+        bool all_lo = true, all_up = true, title = true;
+        while (p < len && is_ascii_alpha(data[p])) {
+            uint8_t ch = data[p];
+            bool up = is_ascii_up(ch);
+            if (up) all_lo = false; else all_up = false;
+            if (p == ws) { if (!up) title = false; } else { if (up) title = false; }
+            p++;
+        }
+        if (p < len && (data[p] == '_' || is_ascii_digit(data[p]))) return false;
+        w = {i, ws, p, has_sp, all_lo, all_up, title};
+        return true;
     }
-    if (p < len && (data[p] == '_' || is_ascii_digit(data[p]))) return false;
+    if (!has_sp && i > 0 && data[i - 1] == '\\') return false;
+    if (!has_sp && i > 0 && is_ascii_lo(data[ws]) && is_ascii_alpha(data[i - 1])) return false;
+    size_t p = ws + 1;
+    bool all_lo = false, all_up = false, title = false;
+    if (is_ascii_lo(data[ws])) {
+        while (p < len && is_ascii_lo(data[p])) p++;
+        all_lo = true;
+    } else if (p < len && is_ascii_lo(data[p])) {
+        while (p < len && is_ascii_lo(data[p])) p++;
+        title = true;
+    } else {
+        while (p < len && is_ascii_up(data[p])) p++;
+        if ((p - ws) >= 3 && p < len && is_ascii_lo(data[p])) {
+            bool is_plural_s = (data[p] == 's' && (p + 1 >= len || !is_ascii_lo(data[p + 1])));
+            if (!is_plural_s) p--;
+        }
+        all_up = true;
+    }
     w = {i, ws, p, has_sp, all_lo, all_up, title};
     return true;
 }
@@ -187,9 +209,19 @@ static void encode_raw_boundary_pure_ids(
             }
             if (q > p) { emit_span(p, q); p = q; continue; }
         }
-        if (is_ascii_alpha(sc0) || (sc0 == '_' && s + 1 < b && (is_ascii_alpha(data[s + 1]) || is_ascii_digit(data[s + 1]) || data[s + 1] == '_'))) {
-            size_t q = s + 1; while (q < b && (is_ascii_alpha(data[q]) || is_ascii_digit(data[q]) || data[q] == '_')) q++;
-            while (q > s + 1 && data[q - 1] == '_' && !(q >= s + 2 && data[q - 2] == '_')) q--;
+        if (is_ascii_alpha(sc0)) {
+            size_t q = s + 1;
+            if (is_ascii_lo(sc0)) {
+                while (q < b && is_ascii_lo(data[q])) q++;
+            } else if (q < b && is_ascii_lo(data[q])) {
+                while (q < b && is_ascii_lo(data[q])) q++;
+            } else {
+                while (q < b && is_ascii_up(data[q])) q++;
+                if ((q - s) >= 3 && q < b && is_ascii_lo(data[q])) {
+                    bool is_plural_s = (data[q] == 's' && (q + 1 >= b || !is_ascii_lo(data[q + 1])));
+                    if (!is_plural_s) q--;
+                }
+            }
             emit_span(p, q); p = q; continue;
         }
         if (!has_sp && (c == ' ' || c == '\t')) {
@@ -203,8 +235,8 @@ static void encode_raw_boundary_pure_ids(
         if (c == '\n' || c == '\r') {
             size_t q = p + 1; while (q < b && (data[q] == '\n' || data[q] == '\r')) q++;
             if (q - p <= 2 && q < b && (data[q] == ' ' || data[q] == '\t')) {
-                uint8_t ic = data[q]; size_t r = q;
-                while (r < b && data[r] == ic && (r - q) < 16) {
+                uint8_t ic = data[q]; size_t max_ind = (q - p == 1) ? 16 : 8; size_t r = q;
+                while (r < b && data[r] == ic && (r - q) < max_ind) {
                     if (ic == ' ' && r + 1 < b && data[r + 1] != ' ' && data[r + 1] != '\t' && data[r + 1] != '\n' && data[r + 1] != '\r') break;
                     r++;
                 }
@@ -220,14 +252,18 @@ static void encode_raw_boundary_pure_ids(
             }
         }
         if (sc0 >= 128) {
-            size_t q = s + 1; while (q < b && data[q] >= 128) q++;
+            size_t cp_len = 1;
+            if ((sc0 & 0xE0) == 0xC0) cp_len = 2;
+            else if ((sc0 & 0xF0) == 0xE0) cp_len = 3;
+            else if ((sc0 & 0xF8) == 0xF0) cp_len = 4;
+            size_t q = std::min(b, s + cp_len);
             emit_span(p, q); p = q; continue;
         }
         size_t q = s + 1;
         while (q < b) {
             uint8_t nc = data[q];
             if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
-            if (nc == '_' && !(q + 1 < b && data[q + 1] == '{')) break;
+            if (nc == '_' && !(q + 1 < b && (data[q + 1] == '{' || data[q + 1] == '_')) && !(q > s && data[q - 1] == '_')) break;
             if (nc == '\\' && q + 1 < b && is_ascii_alpha(data[q + 1])) break;
             q++;
         }
@@ -238,7 +274,7 @@ static void encode_raw_boundary_pure_ids(
 static void encode_sci_ids_only(
     const uint8_t* data, size_t len, const FastTrie& trie, const std::vector<float>& cost,
     const std::vector<uint8_t>& otypes, std::vector<uint32_t>& ids_out, Scratch& sc,
-    bool boundary_pure = false
+    bool boundary_pure
 ) {
     ids_out.clear();
     size_t raw_start = 0;
@@ -255,11 +291,12 @@ static void encode_sci_ids_only(
     size_t i = 0;
     while (i < len) {
         WordInfo w0;
-        if (scan_clean_ascii_word(data, len, i, w0)) {
+        if (scan_clean_ascii_word(data, len, i, w0, boundary_pure)) {
             size_t w0_len = w0.we - w0.ws;
             bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=' || data[w0.we] == '}');
-            bool after_brace = (!w0.has_sp && i > 0 && (data[i - 1] == '{' || data[i - 1] == '(' || data[i - 1] == '[' || data[i - 1] == '.' || data[i - 1] == '/'));
-            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs && !(boundary_pure && after_brace));
+            bool needs_ortho = boundary_pure
+                ? ((w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2))
+                : ((w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs));
             if (needs_ortho) {
                 bool is_caps_run = w0.all_up && (w0_len >= 2);
                 size_t run_end = w0.we;
@@ -272,8 +309,9 @@ static void encode_sci_ids_only(
                 while (run_end < len && n_words < 16 && sc.canon.size() < 120) {
                     if (data[run_end] != ' ') break;
                     WordInfo wn;
-                    if (!scan_clean_ascii_word(data, len, run_end, wn) || !wn.has_sp) break;
+                    if (!scan_clean_ascii_word(data, len, run_end, wn, boundary_pure) || !wn.has_sp) break;
                     if (!(is_caps_run ? wn.all_up : wn.all_lo)) break;
+                    if (boundary_pure && wn.we < len && (is_ascii_alpha(data[wn.we]) || is_ascii_digit(data[wn.we]) || data[wn.we] == '_')) break;
                     sc.canon.push_back(' ');
                     for (size_t k = wn.ws; k < wn.we; ++k) {
                         uint8_t ch = data[k];

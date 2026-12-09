@@ -190,10 +190,14 @@ def main():
         ("KinToken v3-c3 (256K 3P-clean)", Path(r"D:\tproxy\showdown\sci_v3_c3"), "kt"),
         ("KinToken v3-c4 (256K 3P+term)", Path(r"D:\tproxy\showdown\sci_v3_c4"), "kt"),
         ("KinToken v3.1 (128K->16K)", Path(r"D:\tproxy\showdown\sci_v31_128k"), "kt"),
+        ("KinToken v3.2 (128K->8K)", Path(r"D:\tproxy\showdown\sci_v32_128k"), "kt"),
     ]
     if len(sys.argv) >= 2:
         flt = sys.argv[1]
-        models = [m for m in models if flt in m[0] or flt in str(m[1])]
+        matched = [m for m in models if flt in m[0] or flt in str(m[1])]
+        if not matched and Path(flt).exists():
+            matched = [(Path(flt).name, Path(flt), "kt")]
+        models = matched
 
     for name, d, kind in models:
         tm = time.time()

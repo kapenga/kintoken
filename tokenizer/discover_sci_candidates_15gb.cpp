@@ -89,7 +89,7 @@ static const std::unordered_set<std::string>& get_mid_linkers() {
 }
 
 static bool is_valid_op(const std::string& s) {
-    if (s.size() < 2 || s.size() > 7) return false;
+    if (s.size() < 2 || s.size() > 9) return false;
     size_t p = (s[0] == ' ') ? 1 : 0;
     std::string body = s.substr(p);
     if (body.empty()) return false;
@@ -97,17 +97,18 @@ static bool is_valid_op(const std::string& s) {
     for (uint8_t c : body) {
         if (c >= 128) all_asc = false; else all_utf = false;
     }
-    if (all_utf) return true; // Clean UTF-8 math/arrow symbols (e.g. " →", " ≤", " ≥", " ≠")
+    if (all_utf) return true; // Clean UTF-8 math/arrow/typography symbols (e.g. " →", " ≤", " ≥", " ≠", " —")
     if (!all_asc) return false;
     // Allow single-char leading-space ops (" (", " =", " +", " -", " $", etc.)
     if (body.size() == 1) return (s[0] == ' ');
     // Strict canonical multi-char programming/math operators ONLY (ZERO overlapping delimiter combos like "((", "))", "(-", "),")!
     static const std::unordered_set<std::string> CANON_OPS = {
-        "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "/=",
-        "**", "//", "/*", "*/", "&&", "||", "<<", ">>",
+        "==", "!=", "<=", ">=", "->", "=>", "::", "://", "+=", "-=", "*=", "/=",
+        "**", "//", "/*", "*/", "&&", "||", "<<", ">>", "__", "..", "...",
         "^{", "_{", "\\{", "\\}", "\\\\", "$$", "${", "}$", "\\(", "\\)", "\\[", "\\]",
-        "##", "###", "####", "...", "```", "\"\"\"", "'''",
-        "--", "++", "===", "!==", "<<<", ">>>"
+        "##", "###", "####", "```", "\"\"\"", "'''",
+        "--", "---", "----", "--------", "++", "===", "!==", "====", "========",
+        "***", "~~~", "<<<", ">>>", "??", "!!"
     };
     return CANON_OPS.count(body) > 0;
 }
@@ -272,31 +273,39 @@ int main(int argc, char** argv) {
                             if (q - p >= 2 && q - p <= 30) la[std::string((const char*)buf.data() + p, q - p)]++;
                             p = q; continue;
                         }
-                        // 3. Word or code identifier (never steal trailing '_' before '{' like LaTeX P_{1}!)
-                        if (is_alpha(sc0) || (sc0 == '_' && s + 1 < end && (is_alpha(buf[s + 1]) || is_digit(buf[s + 1]) || buf[s + 1] == '_'))) {
+                        // 3. Case-pure word / camelCase / PascalCase / snake_case atom (exact match with v3.2 ortho_factor!)
+                        if (is_alpha(sc0)) {
                             size_t q = s + 1;
-                            bool has_under_dig = (sc0 == '_');
-                            bool all_lo = is_lo(sc0);
-                            while (q < end && (is_alpha(buf[q]) || is_digit(buf[q]) || buf[q] == '_')) {
-                                q++;
-                            }
-                            while (q > s + 1 && buf[q - 1] == '_' && !(q >= s + 2 && buf[q - 2] == '_')) q--;
-                            for (size_t k = s; k < q; ++k) {
-                                if (buf[k] == '_' || is_digit(buf[k])) has_under_dig = true;
-                                if (!is_lo(buf[k])) all_lo = false;
+                            if (is_lo(sc0)) {
+                                while (q < end && is_lo(buf[q])) q++;
+                            } else if (q < end && is_lo(buf[q])) {
+                                // TitleCase: [A-Z][a-z]+
+                                while (q < end && is_lo(buf[q])) q++;
+                            } else {
+                                // ALLCAPS run: [A-Z]+ (split acronym before TitleCase word like XMLHttpRequest, keep APIs/URLs/PRs intact!)
+                                while (q < end && is_up(buf[q])) q++;
+                                if ((q - s) >= 3 && q < end && is_lo(buf[q])) {
+                                    bool is_plural_s = (buf[q] == 's' && (q + 1 >= end || !is_lo(buf[q + 1])));
+                                    if (!is_plural_s) q--;
+                                }
                             }
                             size_t wlen = q - s;
-                            if (!has_under_dig && wlen <= 24) {
+                            bool mid_ident = (q < end && (is_alpha(buf[q]) || is_digit(buf[q]) || buf[q] == '_'))
+                                || (!has_sp && p > off[ci] && (is_alpha(buf[p - 1]) || is_digit(buf[p - 1]) || buf[p - 1] == '_'));
+                            if (wlen >= 2 && wlen <= 24) {
                                 std::string wl; wl.resize(wlen);
                                 for (size_t k = 0; k < wlen; ++k) wl[k] = (char)to_lo(buf[s + k]);
                                 lu[wl]++; blk_words++;
                                 la[" " + wl]++;
-                                if (!has_sp && !clause.empty()) flush_clause();
-                                clause.push_back(std::move(wl));
-                                if (clause.size() >= 24) flush_clause();
+                                if (!mid_ident) {
+                                    if (!has_sp && !clause.empty()) flush_clause();
+                                    clause.push_back(std::move(wl));
+                                    if (clause.size() >= 24) flush_clause();
+                                } else {
+                                    flush_clause();
+                                }
                             } else {
                                 flush_clause();
-                                if (q - p >= 2 && q - p <= 32) la[std::string((const char*)buf.data() + p, q - p)]++;
                             }
                             p = q; continue;
                         }
@@ -325,19 +334,27 @@ int main(int argc, char** argv) {
                             p = q; continue;
                         }
                         if (sc0 >= 128) {
-                            size_t q = s + 1; while (q < end && buf[q] >= 128) q++;
-                            if (q - p >= 2 && q - p <= 12) la[std::string((const char*)buf.data() + p, q - p)]++;
-                            p = q; continue;
+                            // Capture clean single UTF-8 codepoints (2-4 bytes, with optional leading space) AND short UTF-8 runs!
+                            size_t cp_len = 1;
+                            if ((sc0 & 0xE0) == 0xC0) cp_len = 2;
+                            else if ((sc0 & 0xF0) == 0xE0) cp_len = 3;
+                            else if ((sc0 & 0xF8) == 0xF0) cp_len = 4;
+                            size_t cp_end = std::min(end, s + cp_len);
+                            if (cp_end - p >= 2 && cp_end - p <= 6) {
+                                la[std::string((const char*)buf.data() + p, cp_end - p)]++;
+                                if (has_sp && cp_end - s >= 2) la[std::string((const char*)buf.data() + s, cp_end - s)]++;
+                            }
+                            p = cp_end; continue;
                         }
                         size_t q = s + 1;
                         while (q < end) {
                             uint8_t nc = buf[q];
                             if (nc >= 128 || is_alpha(nc) || is_digit(nc) || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
-                            if (nc == '_' && !(q + 1 < end && buf[q + 1] == '{')) break;
+                            if (nc == '_' && !(q + 1 < end && (buf[q + 1] == '{' || buf[q + 1] == '_')) && !(q > s && buf[q - 1] == '_')) break;
                             if (nc == '\\' && q + 1 < end && is_alpha(buf[q + 1])) break;
                             q++;
                         }
-                        if (q - p >= 2 && q - p <= 7) {
+                        if (q - p >= 2 && q - p <= 9) {
                             std::string op((const char*)buf.data() + p, q - p);
                             if (is_valid_op(op)) la[std::move(op)]++;
                         }

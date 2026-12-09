@@ -14,11 +14,13 @@ See **[TOKENIZER_PRINCIPLES.md](TOKENIZER_PRINCIPLES.md)** for the theoretical f
 2. **Boundary-Pure Atomic Pre-Segmentation (`--boundary-pure`):**
    - **Universal Leading-Space Attachment:** Every structural atom owns at most its single leading space (`" ("`, `" ="`, `" \\frac"`, `" 0".." 9"`, `" A".." Z"`). Trailing-space thieves (`", "`, `". "`, `" = "`) are strictly forbidden.
    - **Canonical Operators ONLY (`CANON_OPS`):** Allow single-char leading-space ops and canonical multi-char programming/math ops (`==`, `!=`, `<=`, `>=`, `->`, `=>`, `::`, `+=`, `-=`, `*=`, `/=`, `**`, `//`, `/*`, `*/`, `&&`, `||`, `<<`, `>>`, `^{`, `_{`, `\\{`, `\\}`, `\\\\`, `$$`, `...`, ` ``` `). **Strictly forbid** arbitrary overlapping delimiter pairs (`((`, `))`, `)(`, `(-`, `)-`, `),`, `).`, `};`) — those cost `-4%` to `-6%` Hard `DiffLeft` stability on reasoning!
-   - **Atomic Newline+Indentation:** `\r?\n[ \t]*` stays one clean token (`\n    `, `\n        `, `\n\t`, `\n\n`), stopping before any single space attached to the next atom.
+   - **Atomic Newline+Indentation (Even + Odd):** `\r?\n` + `1..16` spaces (`"\n "`..`"\n                "`), `\n\n` + `1..8` spaces, and `\n\t`..`\n\t\t\t\t` are EM-protected atomic tokens! Because the next word steals 1 leading space (`" let"`), 4/8/12/16-space code indentation becomes **odd** runs (`"\n   "`, `"\n       "`, `"\n           "`, `"\n               "`) — explicitly protecting both even and odd runs prevents `\n` + spaces splitting in Python/Rust/JS/C++.
    - **Strict Single-Digit Arithmetic:** `0..9` and `" 0".." 9"` only — never merge multi-digit numbers.
-   - **Intact `\LaTeX` Macros & Code Identifiers:** `\\[A-Za-z]+` and `[A-Za-z_][A-Za-z0-9_]*` never split across boundaries or steal Option-B modes inside `{word}`.
-   - **Clean English Contractions:** `'s`, `'t`, `'re`, `'ve`, `'ll`, `'d`, `'m` stay intact.
+   - **Intact `\LaTeX` Macros + Clean `camelCase`/`PascalCase`/`snake_case` Ortho-Routing (`v3.2`):** Keep `\\[A-Za-z]+` intact, and split mixed-case / `snake_case` code identifiers at case transitions (`[a-z][A-Z]`, `[A-Z]+[A-Z][a-z]`, preserving `APIs`/`URLs`/`PRs`) and `_` so every piece (`applyShiftStrategy` → `(' apply', m=0) + (' shift', m=3) + (' strategy', m=3)`, `TensorFlow` → `(' tensor', m=1) + (' flow', m=3)`, `XMLHttpRequest` → `(' xml', m=5) + (' http', m=3) + (' request', m=3)`) shares its exact canonical semantic token ID with prose!
+   - **Unified Bare-Word Option-B Factorization (`v3.2`):** Route *all* standalone bare words (`len >= 2`, including after `{ ( [ . / _` and before `. ( [ : = } /`) through canonical `LATIN_FULL` `mode=2/3/5` (`' word'`), eliminating redundant bare-twin tokens (`ortho_type=3`) so `api`, `/api/`, `api.`, and `(born)` share the exact same token ID, concept cluster, and `InDocCopy` entry!
+   - **Clean English Contractions & Single UTF-8 Codepoints:** `'s`, `'t`, `'re`, `'ve`, `'ll`, `'d`, `'m` stay intact; non-ASCII symbols (`—`, `–`, `→`, `≤`, `≥`, `á`, `é`, `ü`) are discovered per-codepoint with optional leading space.
    - **Option-B 6-Mode Factorized Surface Orthography:** Collapses `" word"`, `" Word"`, `"word"`, `"Word"`, `" WORD"`, `"WORD"` onto one canonical ID, boosting Pillar 1 stability *above* BPE.
+   - **Train/Dev Encoder Parity Guard:** `boundary_pure` is a mandatory non-default argument in both `build_sci_orthofactor.cpp` and `build_sci_cooc_64gb.cpp` so train, dev, and co-occurrence streams can *never* diverge.
 3. **High-PMI Cross-Domain 2-, 3-, and 4-Word Semantic Compounds:**
    - **NEVER** allow arbitrary overlapping 2-word Viterbi merges (`" of the"`, `" the function"`) — they destroy Pillar 1 stability (`-16%` to `-31%`).
    - Admit **only** genuine non-stopword High-PMI semantic entities:
@@ -89,13 +91,15 @@ python -u geometry/bench_w2v_embeddings.py \
 
 ---
 
-## Verified Reference Benchmark (`KinToken v3-c3`, `V = 262,144`, `15 GB` Discovery)
+## Verified Reference Benchmark (`KinToken v3.2`, `V = 131,072 → C = 8,192`, `15 GB` Discovery, `25.5 GB` Co-Occ)
 
-| Domain | `BPE-32K` `LCP≥12` | **`v3-c3` `LCP≥12`** | `BPE-32K` `DiffLeft` | **`v3-c3` `DiffLeft`** | `BPE-32K` `B/tok` | **`v3-c3` `B/tok`** |
+| Domain | `BPE-32K` `LCP≥12` | **`v3.2` `LCP≥12`** | `BPE-32K` `DiffLeft` | **`v3.2` `DiffLeft`** | `BPE-32K` `B/tok` | **`v3.2` `B/tok`** |
 |---|---:|---:|---:|---:|---:|---:|
-| `math` | `90.44%` | **`91.55%`** | `63.76%` | **`68.47%` (+4.71%)** | `3.499` | `3.476` *(1-dig)* |
-| `arxiv` | `85.76%` | **`85.90%`** | `61.26%` | **`65.29%` (+4.03%)** | `3.545` | **`3.558`** |
-| `code` | `85.81%` | **`87.36%`** | `62.41%` | **`65.76%` (+3.35%)** | `3.842` | `3.807` *(1-dig)* |
-| `reasoning` | `88.78%` | **`91.27%`** | `62.92%` | **`72.98%` (+10.06%!)** | `3.559` | `3.495` *(1-dig)* |
-| `english` | `84.36%` | **`84.69%`** | `64.57%` | **`67.29%` (+2.72%)** | `4.075` | **`4.408` (+8.2%)** |
-| **OVERALL** | `87.03%` | **`88.15%` (5/5 WIN)** | `62.98%` | **`67.96%` (5/5 WIN)** | `3.691` | **`3.719` (`3.776` tr)** |
+| `math` | `90.44%` | **`91.49%`** | `63.76%` | **`68.23%` (+4.47%)** | `3.499` | `3.484` *(1-dig)* |
+| `arxiv` | `85.76%` | **`85.82%`** | `61.26%` | **`65.09%` (+3.83%)** | `3.545` | **`3.576`** |
+| `code` | `85.81%` | **`87.29%`** | `62.41%` | **`65.69%` (+3.28%)** | `3.842` | **`3.951` (+2.8%, 1-dig!)** |
+| `reasoning` | `88.78%` | **`91.00%`** | `62.92%` | **`72.88%` (+9.96%!)** | `3.559` | `3.511` *(1-dig)* |
+| `english` | `84.36%` | **`84.57%`** | `64.57%` | **`67.20%` (+2.63%)** | `4.075` | **`4.362` (+7.0%)** |
+| **OVERALL** | `87.03%` | **`88.03%` (5/5 WIN)** | `62.98%` | **`67.82%` (5/5 WIN)** | `3.691` | **`3.749` (`3.797` tr)** |
+
+- **8K Core Concept Cut (`PPMI-SVD`, `n_sing = 2,000`):** `O1_TOTAL = 2.24299 bpb` (`c = 2.13723 + l = 0.10577`), `med_cos = 0.8689`, `sing_mass = 83.86%`, **`0` zero-train dev tokens**, `99.987%` active vocab in 3 GB.

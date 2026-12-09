@@ -262,24 +262,44 @@ struct WordInfo {
     bool title;
 };
 
-static bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, WordInfo& w) {
+static bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, WordInfo& w, bool boundary_pure) {
     bool has_sp = (data[i] == ' ');
     size_t ws = has_sp ? (i + 1) : i;
     if (ws >= len || !is_ascii_alpha(data[ws])) return false;
-    // Must not be preceded by underscore/alnum/backslash if !has_sp (so code idents & \LaTeX macros stay intact!)
-    if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_' || data[i - 1] == '\\')) return false;
-    size_t p = ws;
-    bool all_lo = true, all_up = true, title = true;
-    while (p < len && is_ascii_alpha(data[p])) {
-        uint8_t ch = data[p];
-        bool up = is_ascii_up(ch);
-        if (up) all_lo = false; else all_up = false;
-        if (p == ws) { if (!up) title = false; } else { if (up) title = false; }
-        p++;
+    if (!boundary_pure) {
+        if (!has_sp && i > 0 && (is_ascii_alpha(data[i - 1]) || is_ascii_digit(data[i - 1]) || data[i - 1] == '_' || data[i - 1] == '\\')) return false;
+        size_t p = ws;
+        bool all_lo = true, all_up = true, title = true;
+        while (p < len && is_ascii_alpha(data[p])) {
+            uint8_t ch = data[p];
+            bool up = is_ascii_up(ch);
+            if (up) all_lo = false; else all_up = false;
+            if (p == ws) { if (!up) title = false; } else { if (up) title = false; }
+            p++;
+        }
+        if (p < len && (data[p] == '_' || is_ascii_digit(data[p]))) return false;
+        w = {i, ws, p, has_sp, all_lo, all_up, title};
+        return true;
     }
-    // If attached to underscore or digit (e.g. "foo_bar", "x1"), leave as raw code identifier!
-    if (p < len && (data[p] == '_' || is_ascii_digit(data[p]))) return false;
-    // Must be >= 2 chars (or 1 char lowercase inside a multi-word clause, handled by caller)
+    // Boundary-pure v3.2: keep \LaTeX macros intact, split camelCase / PascalCase / ACRONYMWord / snake_case into case-pure atoms!
+    if (!has_sp && i > 0 && data[i - 1] == '\\') return false;
+    if (!has_sp && i > 0 && is_ascii_lo(data[ws]) && is_ascii_alpha(data[i - 1])) return false;
+    size_t p = ws + 1;
+    bool all_lo = false, all_up = false, title = false;
+    if (is_ascii_lo(data[ws])) {
+        while (p < len && is_ascii_lo(data[p])) p++;
+        all_lo = true;
+    } else if (p < len && is_ascii_lo(data[p])) {
+        while (p < len && is_ascii_lo(data[p])) p++;
+        title = true;
+    } else {
+        while (p < len && is_ascii_up(data[p])) p++;
+        if ((p - ws) >= 3 && p < len && is_ascii_lo(data[p])) {
+            bool is_plural_s = (data[p] == 's' && (p + 1 >= len || !is_ascii_lo(data[p + 1])));
+            if (!is_plural_s) p--;
+        }
+        all_up = true;
+    }
     w = {i, ws, p, has_sp, all_lo, all_up, title};
     return true;
 }
@@ -329,12 +349,20 @@ static void encode_raw_boundary_pure(
                 p = q; continue;
             }
         }
-        // 4. Intact identifier / bare word: [A-Za-z_][A-Za-z0-9_]* (NEVER steal trailing '_' before '{' like LaTeX P_{1}!)
-        if (is_ascii_alpha(sc0) || (sc0 == '_' && s + 1 < b && (is_ascii_alpha(data[s + 1]) || is_ascii_digit(data[s + 1]) || data[s + 1] == '_'))) {
+        // 4. Case-pure alphabetic atom (never glues '_' or mid-word uppercase transitions!)
+        if (is_ascii_alpha(sc0)) {
             size_t q = s + 1;
-            while (q < b && (is_ascii_alpha(data[q]) || is_ascii_digit(data[q]) || data[q] == '_')) q++;
-            // Strip trailing '_' if not part of dunder (e.g. "P_{1}" -> "P" + "_{", while "__init__" stays intact!)
-            while (q > s + 1 && data[q - 1] == '_' && !(q >= s + 2 && data[q - 2] == '_')) q--;
+            if (is_ascii_lo(sc0)) {
+                while (q < b && is_ascii_lo(data[q])) q++;
+            } else if (q < b && is_ascii_lo(data[q])) {
+                while (q < b && is_ascii_lo(data[q])) q++;
+            } else {
+                while (q < b && is_ascii_up(data[q])) q++;
+                if ((q - s) >= 3 && q < b && is_ascii_lo(data[q])) {
+                    bool is_plural_s = (data[q] == 's' && (q + 1 >= b || !is_ascii_lo(data[q + 1])));
+                    if (!is_plural_s) q--;
+                }
+            }
             emit_span(p, q);
             p = q; continue;
         }
@@ -352,11 +380,12 @@ static void encode_raw_boundary_pure(
         if (c == '\n' || c == '\r') {
             size_t q = p + 1;
             while (q < b && (data[q] == '\n' || data[q] == '\r')) q++;
-            // Attach pure indentation immediately after a single newline (e.g. "\n    ", "\n        ", "\n\t")
+            // Attach pure indentation immediately after 1 or 2 newlines (e.g. "\n   ", "\n       ", "\n\t")
             if (q - p <= 2 && q < b && (data[q] == ' ' || data[q] == '\t')) {
                 uint8_t ic = data[q];
+                size_t max_ind = (q - p == 1) ? 16 : 8;
                 size_t r = q;
-                while (r < b && data[r] == ic && (r - q) < 16) {
+                while (r < b && data[r] == ic && (r - q) < max_ind) {
                     if (ic == ' ' && r + 1 < b && data[r + 1] != ' ' && data[r + 1] != '\t' && data[r + 1] != '\n' && data[r + 1] != '\r') break;
                     r++;
                 }
@@ -376,10 +405,13 @@ static void encode_raw_boundary_pure(
                 }
             }
         }
-        // 8. UTF-8 multi-byte run (with optional leading space)
+        // 8. Single UTF-8 codepoint (2..4 bytes, with optional leading space!)
         if (sc0 >= 128) {
-            size_t q = s + 1;
-            while (q < b && data[q] >= 128) q++;
+            size_t cp_len = 1;
+            if ((sc0 & 0xE0) == 0xC0) cp_len = 2;
+            else if ((sc0 & 0xF0) == 0xE0) cp_len = 3;
+            else if ((sc0 & 0xF8) == 0xF0) cp_len = 4;
+            size_t q = std::min(b, s + cp_len);
             emit_span(p, q);
             p = q; continue;
         }
@@ -388,7 +420,7 @@ static void encode_raw_boundary_pure(
         while (q < b) {
             uint8_t nc = data[q];
             if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
-            if (nc == '_' && !(q + 1 < b && data[q + 1] == '{')) break;
+            if (nc == '_' && !(q + 1 < b && (data[q + 1] == '{' || data[q + 1] == '_')) && !(q > s && data[q - 1] == '_')) break;
             if (nc == '\\' && q + 1 < b && is_ascii_alpha(data[q + 1])) break;
             q++;
         }
@@ -401,7 +433,7 @@ static void encode_sci_factorized(
     const uint8_t* data, size_t len, const FastTrie& trie, const std::vector<float>& cost,
     const std::vector<uint8_t>& otypes, const std::vector<Token>& toks,
     std::vector<uint32_t>& ids_out, std::vector<uint8_t>& modes_out, Scratch& sc,
-    bool boundary_pure = false
+    bool boundary_pure
 ) {
     ids_out.clear(); modes_out.clear();
     size_t raw_start = 0;
@@ -420,11 +452,12 @@ static void encode_sci_factorized(
     size_t i = 0;
     while (i < len) {
         WordInfo w0;
-        if (scan_clean_ascii_word(data, len, i, w0)) {
+        if (scan_clean_ascii_word(data, len, i, w0, boundary_pure)) {
             size_t w0_len = w0.we - w0.ws;
             bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=' || data[w0.we] == '}');
-            bool after_brace = (!w0.has_sp && i > 0 && (data[i - 1] == '{' || data[i - 1] == '(' || data[i - 1] == '[' || data[i - 1] == '.' || data[i - 1] == '/'));
-            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs && !(boundary_pure && after_brace));
+            bool needs_ortho = boundary_pure
+                ? ((w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2))
+                : ((w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs));
             if (needs_ortho) {
                 bool is_caps_run = w0.all_up && (w0_len >= 2);
                 size_t run_end = w0.we;
@@ -438,9 +471,11 @@ static void encode_sci_factorized(
                 while (run_end < len && n_words < 16 && sc.canon.size() < 120) {
                     if (data[run_end] != ' ') break;
                     WordInfo wn;
-                    if (!scan_clean_ascii_word(data, len, run_end, wn) || !wn.has_sp) break;
+                    if (!scan_clean_ascii_word(data, len, run_end, wn, boundary_pure) || !wn.has_sp) break;
                     bool ok_next = is_caps_run ? wn.all_up : wn.all_lo;
                     if (!ok_next) break;
+                    // In boundary_pure, don't chain into a lowercase prefix of a camelCase/snake_case identifier!
+                    if (boundary_pure && wn.we < len && (is_ascii_alpha(data[wn.we]) || is_ascii_digit(data[wn.we]) || data[wn.we] == '_')) break;
                     sc.canon.push_back(' ');
                     for (size_t k = wn.ws; k < wn.we; ++k) {
                         uint8_t ch = data[k];
@@ -528,21 +563,21 @@ int main(int argc, char** argv) {
         seen.insert(sp);
         toks.push_back(std::move(t));
     }
-    const std::vector<std::string> clean_delims = boundary_pure
+    std::vector<std::string> clean_delims = boundary_pure
         ? std::vector<std::string>{
-            "\n\n", "\r\n", "\r\n\r\n", "\t\t",
-            "\n  ", "\n    ", "\n      ", "\n        ", "\n          ", "\n            ", "\n\t", "\n\t\t",
-            "  ", "    ", "      ", "        ",
+            "\n\n", "\r\n", "\r\n\r\n", "\t\t", "\t\t\t", "\t\t\t\t",
+            "\n\t", "\n\t\t", "\n\t\t\t", "\n\t\t\t\t",
             " 0", " 1", " 2", " 3", " 4", " 5", " 6", " 7", " 8", " 9",
             " A", " B", " C", " D", " E", " F", " G", " H", " I", " J", " K", " L", " M",
             " N", " O", " P", " Q", " R", " S", " T", " U", " V", " W", " X", " Y", " Z",
             " a", " b", " c", " d", " e", " f", " g", " h", " i", " j", " k", " l", " m",
             " n", " o", " p", " q", " r", " s", " t", " u", " v", " w", " x", " y", " z",
             "'s", "'t", "'re", "'ve", "'ll", "'d", "'m",
-            " (", " [", " {", " $", " =", " +", " -", " *", " /", " <", " >", " |", " &", " \"", " '", " `", " #", " :", " ;", " !", " ?", " ~", " ^", " %", " @", " \\",
-            " ==", " !=", " <=", " >=", " ->", " =>", " $(", " $[", " $$", " +=", " -=", " *=", " /=", " <<", " >>", " &&", " ||", " ::", " //", " /*", " **", " ...", " --", " \"\"", " ''", " ``", " ```",
+            " (", " [", " {", " $", " =", " +", " -", " *", " /", " <", " >", " |", " &", " \"", " '", " `", " #", " :", " ;", " !", " ?", " ~", " ^", " %", " @", " \\", " _", " )", " ]", " }",
+            " ==", " !=", " <=", " >=", " ->", " =>", " $(", " $[", " $$", " +=", " -=", " *=", " /=", " <<", " >>", " &&", " ||", " ::", " ://", " //", " /*", " **", " ..", " ...", " --", " ---", " ===", " !==", " __", " \"\"", " ''", " ``", " ```",
             "^{", "_{", "\\{", "\\}", "\\\\", "$$", "${", "}$", " ${", "\\(", "\\)", "\\[", "\\]", "##", "###", "####",
-            "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "/=", "**", "//", "/*", "*/", "&&", "||", "<<", ">>", "...", "```", "\"\"\"", "'''"
+            "==", "!=", "<=", ">=", "->", "=>", "::", "://", "+=", "-=", "*=", "/=", "**", "//", "/*", "*/", "&&", "||", "<<", ">>", "__", "..", "...", "```", "\"\"\"", "'''",
+            "--", "---", "----", "--------", "++", "===", "!==", "====", "========", "***", "~~~", "??", "!!"
         }
         : std::vector<std::string>{
             "\n\n", "\r\n", "\r\n\r\n", "\n  ", "\n    ", "\n      ", "\n        ", "\n\t", "\t\t",
@@ -551,12 +586,19 @@ int main(int argc, char** argv) {
             "^{", "_{", "):", ":\n", ",\n", ";\n", "{\n", "}\n", "(\n", ")\n", "]\n", ".\n",
             "\\{", "\\}", "\\\\", "$$", "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "**", "//", "/*", "*/", "&&", "||"
         };
+    if (boundary_pure) {
+        // Explicit atomic even + odd indentation runs (\n + 1..16 spaces, \n\n + 1..8 spaces, 2..16 spaces)!
+        for (int nsp = 1; nsp <= 16; ++nsp) clean_delims.push_back("\n" + std::string(nsp, ' '));
+        for (int nsp = 1; nsp <= 8; ++nsp)  clean_delims.push_back("\n\n" + std::string(nsp, ' '));
+        for (int nsp = 2; nsp <= 16; ++nsp) clean_delims.push_back(std::string(nsp, ' '));
+    }
     for (const auto& ds : clean_delims) {
         if (seen.insert(ds).second) {
             Token t; t.bytes.assign(ds.begin(), ds.end()); t.flags = 0;
             toks.push_back(std::move(t));
         }
     }
+    const uint32_t em_protect_end = boundary_pure ? (uint32_t)toks.size() : PROTECTED_V;
     for (const auto& rc : raw_cands) {
         // Strip any \n or \r accidentally kept by brepair line mode
         std::vector<uint8_t> b;
@@ -663,23 +705,23 @@ int main(int argc, char** argv) {
                   << " Panel_stem_O0=" << (em_bits / (double)panel_raw_tot) << " bpb\n" << std::flush;
 
         if (next_V < V) {
-            std::vector<std::pair<double, uint32_t>> scored(V - PROTECTED_V);
+            std::vector<std::pair<double, uint32_t>> scored(V - em_protect_end);
             #pragma omp parallel
             {
                 std::vector<uint32_t> out, pp, pt; std::vector<float> dp;
                 #pragma omp for schedule(dynamic, 256)
-                for (int64_t v = PROTECTED_V; v < (int64_t)V; ++v) {
-                    if (cnt[v] == 0) scored[v - PROTECTED_V] = {-1.0, (uint32_t)v};
+                for (int64_t v = em_protect_end; v < (int64_t)V; ++v) {
+                    if (cnt[v] == 0) scored[v - em_protect_end] = {-1.0, (uint32_t)v};
                     else {
                         float alt = trie.encode_viterbi(toks[v].bytes.data(), toks[v].bytes.size(), cost, out, dp, pp, pt, (int32_t)v);
-                        scored[v - PROTECTED_V] = {(double)cnt[v] * std::max(0.0, (double)alt - (double)cost[v]), (uint32_t)v};
+                        scored[v - em_protect_end] = {(double)cnt[v] * std::max(0.0, (double)alt - (double)cost[v]), (uint32_t)v};
                     }
                 }
             }
             std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             std::vector<Token> nt; std::vector<float> nc; nt.reserve(next_V); nc.reserve(next_V);
-            for (uint32_t v = 0; v < PROTECTED_V; ++v) { nt.push_back(toks[v]); nc.push_back(cost[v]); }
-            for (uint32_t k = 0; k < next_V - PROTECTED_V; ++k) {
+            for (uint32_t v = 0; v < em_protect_end; ++v) { nt.push_back(toks[v]); nc.push_back(cost[v]); }
+            for (uint32_t k = 0; k < next_V - em_protect_end; ++k) {
                 uint32_t ov = scored[k].second; nt.push_back(std::move(toks[ov])); nc.push_back(cost[ov]);
             }
             toks = std::move(nt); cost = std::move(nc);
@@ -762,7 +804,7 @@ int main(int argc, char** argv) {
         #pragma omp for schedule(dynamic, 128)
         for (int64_t di = 0; di < (int64_t)n_docs; ++di) {
             const auto& d = tr_docs[di];
-            encode_sci_factorized(tr_raw.data() + d.byte_off, d.byte_len, trie, cost, otypes, toks, ids, modes, sc);
+            encode_sci_factorized(tr_raw.data() + d.byte_off, d.byte_len, trie, cost, otypes, toks, ids, modes, sc, boundary_pure);
             for (size_t k = 0; k < ids.size(); ++k) {
                 uint32_t v = ids[k]; uint8_t md = modes[k];
                 lf[v]++; lm[(size_t)v * 6 + md]++;
