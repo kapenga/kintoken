@@ -105,7 +105,8 @@ static bool is_valid_op(const std::string& s) {
     static const std::unordered_set<std::string> CANON_OPS = {
         "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "/=",
         "**", "//", "/*", "*/", "&&", "||", "<<", ">>",
-        "^{", "_{", "\\{", "\\}", "\\\\", "$$", "...", "```", "\"\"\"", "'''",
+        "^{", "_{", "\\{", "\\}", "\\\\", "$$", "${", "}$", "\\(", "\\)", "\\[", "\\]",
+        "##", "###", "####", "...", "```", "\"\"\"", "'''",
         "--", "++", "===", "!==", "<<<", ">>>"
     };
     return CANON_OPS.count(body) > 0;
@@ -271,15 +272,18 @@ int main(int argc, char** argv) {
                             if (q - p >= 2 && q - p <= 30) la[std::string((const char*)buf.data() + p, q - p)]++;
                             p = q; continue;
                         }
-                        // 3. Word or code identifier
-                        if (is_alpha(sc0) || sc0 == '_') {
+                        // 3. Word or code identifier (never steal trailing '_' before '{' like LaTeX P_{1}!)
+                        if (is_alpha(sc0) || (sc0 == '_' && s + 1 < end && (is_alpha(buf[s + 1]) || is_digit(buf[s + 1]) || buf[s + 1] == '_'))) {
                             size_t q = s + 1;
                             bool has_under_dig = (sc0 == '_');
                             bool all_lo = is_lo(sc0);
                             while (q < end && (is_alpha(buf[q]) || is_digit(buf[q]) || buf[q] == '_')) {
-                                if (buf[q] == '_' || is_digit(buf[q])) has_under_dig = true;
-                                if (!is_lo(buf[q])) all_lo = false;
                                 q++;
+                            }
+                            while (q > s + 1 && buf[q - 1] == '_' && !(q >= s + 2 && buf[q - 2] == '_')) q--;
+                            for (size_t k = s; k < q; ++k) {
+                                if (buf[k] == '_' || is_digit(buf[k])) has_under_dig = true;
+                                if (!is_lo(buf[k])) all_lo = false;
                             }
                             size_t wlen = q - s;
                             if (!has_under_dig && wlen <= 24) {
@@ -328,7 +332,8 @@ int main(int argc, char** argv) {
                         size_t q = s + 1;
                         while (q < end) {
                             uint8_t nc = buf[q];
-                            if (nc >= 128 || is_alpha(nc) || is_digit(nc) || nc == '_' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+                            if (nc >= 128 || is_alpha(nc) || is_digit(nc) || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+                            if (nc == '_' && !(q + 1 < end && buf[q + 1] == '{')) break;
                             if (nc == '\\' && q + 1 < end && is_alpha(buf[q + 1])) break;
                             q++;
                         }
@@ -411,11 +416,11 @@ int main(int argc, char** argv) {
     std::vector<CompRec> c2_ok, c3_ok, c4_ok;
     const double N_W = std::max<double>((double)tot_words, 1.0);
 
-    // 2-Word High-PMI Compounds: STRICT cross-domain (nd >= 2) + high PMI & stickiness!
+    // 2-Word High-PMI Compounds: STRICT cross-domain (nd >= 2), widened band for rich STEM/knowledge concepts!
     for (const auto& kv : comp2_map) {
         const auto& st = kv.second;
         int nd = popcount8(st.dom_mask);
-        if (st.cnt < 300 || nd < 2 || st.chunks < 25) continue;
+        if (st.cnt < 200 || nd < 2 || st.chunks < 20) continue;
         auto ws = split_sp(kv.first);
         if (ws.size() != 2) continue;
         auto i0 = word_uni.find(ws[0]), i1 = word_uni.find(ws[1]);
@@ -423,15 +428,15 @@ int main(int argc, char** argv) {
         double c0 = (double)i0->second, c1 = (double)i1->second, c12 = (double)st.cnt;
         double pmi = std::log2((c12 * N_W) / (c0 * c1));
         double stick = std::max(c12 / c0, c12 / c1);
-        if (pmi >= 8.0 && stick >= 0.15) {
+        if (pmi >= 6.5 && stick >= 0.10) {
             c2_ok.push_back({c12 * pmi * (double)nd, pmi, stick, st.cnt, nd, st.chunks, kv.first});
         }
     }
-    // 3-Word High-PMI Compounds: STRICT nd >= 3 + BOTH ends tightly bound (no truncated fragments!)
+    // 3-Word High-PMI Compounds: STRICT nd >= 3 + BOTH ends tightly bound!
     for (const auto& kv : comp3_map) {
         const auto& st = kv.second;
         int nd = popcount8(st.dom_mask);
-        if (st.cnt < 200 || nd < 3 || st.chunks < 20) continue;
+        if (st.cnt < 120 || nd < 3 || st.chunks < 15) continue;
         auto ws = split_sp(kv.first);
         if (ws.size() != 3) continue;
         auto i0 = word_uni.find(ws[0]), i1 = word_uni.find(ws[1]), i2 = word_uni.find(ws[2]);
@@ -439,20 +444,19 @@ int main(int argc, char** argv) {
         double p0 = (double)i0->second / N_W, p1 = (double)i1->second / N_W, p2 = (double)i2->second / N_W;
         double p123 = (double)st.cnt / N_W;
         double pmi3 = std::log2(std::max(p123 / std::max(p0 * p1 * p2, 1e-30), 1e-12));
-        // Check prefix/suffix bigram stickiness if present so truncated sub-phrases are rejected!
         std::string pre = " " + ws[0] + " " + ws[1], suf = " " + ws[1] + " " + ws[2];
         auto ip = comp2_map.find(pre), is = comp2_map.find(suf);
         double stick_l = (ip != comp2_map.end() && ip->second.cnt > 0) ? ((double)st.cnt / (double)ip->second.cnt) : 1.0;
         double stick_r = (is != comp2_map.end() && is->second.cnt > 0) ? ((double)st.cnt / (double)is->second.cnt) : 1.0;
-        if (pmi3 >= 14.5 && std::min(stick_l, stick_r) >= 0.15) {
+        if (pmi3 >= 13.5 && std::min(stick_l, stick_r) >= 0.12) {
             c3_ok.push_back({(double)st.cnt * pmi3 * (double)nd, pmi3, std::min(stick_l, stick_r), st.cnt, nd, st.chunks, kv.first});
         }
     }
-    // 4-Word High-PMI Compounds: STRICT nd >= 3 + BOTH 3-word ends bound (zero overlapping 4-grams!)
+    // 4-Word High-PMI Compounds: STRICT nd >= 3 + BOTH 3-word ends bound!
     for (const auto& kv : comp4_map) {
         const auto& st = kv.second;
         int nd = popcount8(st.dom_mask);
-        if (st.cnt < 150 || nd < 3 || st.chunks < 15) continue;
+        if (st.cnt < 100 || nd < 3 || st.chunks < 12) continue;
         auto ws = split_sp(kv.first);
         if (ws.size() != 4) continue;
         double p_prod = 1.0; bool ok = true;
@@ -468,7 +472,7 @@ int main(int argc, char** argv) {
         auto ip = comp3_map.find(pre3), is = comp3_map.find(suf3);
         double sl = (ip != comp3_map.end() && ip->second.cnt > 0) ? ((double)st.cnt / (double)ip->second.cnt) : 1.0;
         double sr = (is != comp3_map.end() && is->second.cnt > 0) ? ((double)st.cnt / (double)is->second.cnt) : 1.0;
-        if (pmi4 >= 20.0 && std::min(sl, sr) >= 0.25) {
+        if (pmi4 >= 19.0 && std::min(sl, sr) >= 0.20) {
             c4_ok.push_back({(double)st.cnt * pmi4 * (double)nd, pmi4, std::min(sl, sr), st.cnt, nd, st.chunks, kv.first});
         }
     }

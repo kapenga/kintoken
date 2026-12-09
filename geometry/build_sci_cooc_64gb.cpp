@@ -187,8 +187,9 @@ static void encode_raw_boundary_pure_ids(
             }
             if (q > p) { emit_span(p, q); p = q; continue; }
         }
-        if (is_ascii_alpha(sc0) || sc0 == '_') {
+        if (is_ascii_alpha(sc0) || (sc0 == '_' && s + 1 < b && (is_ascii_alpha(data[s + 1]) || is_ascii_digit(data[s + 1]) || data[s + 1] == '_'))) {
             size_t q = s + 1; while (q < b && (is_ascii_alpha(data[q]) || is_ascii_digit(data[q]) || data[q] == '_')) q++;
+            while (q > s + 1 && data[q - 1] == '_' && !(q >= s + 2 && data[q - 2] == '_')) q--;
             emit_span(p, q); p = q; continue;
         }
         if (!has_sp && (c == ' ' || c == '\t')) {
@@ -225,7 +226,8 @@ static void encode_raw_boundary_pure_ids(
         size_t q = s + 1;
         while (q < b) {
             uint8_t nc = data[q];
-            if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == '_' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+            if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+            if (nc == '_' && !(q + 1 < b && data[q + 1] == '{')) break;
             if (nc == '\\' && q + 1 < b && is_ascii_alpha(data[q + 1])) break;
             q++;
         }

@@ -329,10 +329,12 @@ static void encode_raw_boundary_pure(
                 p = q; continue;
             }
         }
-        // 4. Intact identifier / bare word: [A-Za-z_][A-Za-z0-9_]* (with optional leading space)
-        if (is_ascii_alpha(sc0) || sc0 == '_') {
+        // 4. Intact identifier / bare word: [A-Za-z_][A-Za-z0-9_]* (NEVER steal trailing '_' before '{' like LaTeX P_{1}!)
+        if (is_ascii_alpha(sc0) || (sc0 == '_' && s + 1 < b && (is_ascii_alpha(data[s + 1]) || is_ascii_digit(data[s + 1]) || data[s + 1] == '_'))) {
             size_t q = s + 1;
             while (q < b && (is_ascii_alpha(data[q]) || is_ascii_digit(data[q]) || data[q] == '_')) q++;
+            // Strip trailing '_' if not part of dunder (e.g. "P_{1}" -> "P" + "_{", while "__init__" stays intact!)
+            while (q > s + 1 && data[q - 1] == '_' && !(q >= s + 2 && data[q - 2] == '_')) q--;
             emit_span(p, q);
             p = q; continue;
         }
@@ -385,7 +387,8 @@ static void encode_raw_boundary_pure(
         size_t q = s + 1;
         while (q < b) {
             uint8_t nc = data[q];
-            if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == '_' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+            if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+            if (nc == '_' && !(q + 1 < b && data[q + 1] == '{')) break;
             if (nc == '\\' && q + 1 < b && is_ascii_alpha(data[q + 1])) break;
             q++;
         }
@@ -538,7 +541,7 @@ int main(int argc, char** argv) {
             "'s", "'t", "'re", "'ve", "'ll", "'d", "'m",
             " (", " [", " {", " $", " =", " +", " -", " *", " /", " <", " >", " |", " &", " \"", " '", " `", " #", " :", " ;", " !", " ?", " ~", " ^", " %", " @", " \\",
             " ==", " !=", " <=", " >=", " ->", " =>", " $(", " $[", " $$", " +=", " -=", " *=", " /=", " <<", " >>", " &&", " ||", " ::", " //", " /*", " **", " ...", " --", " \"\"", " ''", " ``", " ```",
-            "^{", "_{", "\\{", "\\}", "\\\\", "$$",
+            "^{", "_{", "\\{", "\\}", "\\\\", "$$", "${", "}$", " ${", "\\(", "\\)", "\\[", "\\]", "##", "###", "####",
             "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "/=", "**", "//", "/*", "*/", "&&", "||", "<<", ">>", "...", "```", "\"\"\"", "'''"
         }
         : std::vector<std::string>{
