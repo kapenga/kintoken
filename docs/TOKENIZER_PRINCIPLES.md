@@ -63,6 +63,8 @@ Every candidate tokenizer built for KinToken must pass automated pre-training ve
 | `KinToken v1 (448K, unconstrained multi)` | `5.137` | `63.82%` | `31.78%` | `15.2%` (`18.9%` arXiv) | `1.17068 bpb` (`+0.0377` vs BPE; won English, lost arXiv/reasoning) |
 | `KinToken v2.1 (256K, boundary-pure 2w Viterbi)` | `4.187` | `71.15%` | `43.60%` | `0.0%` | Fixed Pillar 2, but overlapping 2-word Viterbi still hurt Pillar 1 |
 | `KinToken v2.3 (256K, bipartite sync 2w)` | `3.930` | `78.44%` | `54.34%` | `0.0%` | Eliminated domino shifts, but merging determiner+noun still split every noun into ~10 IDs |
-| **`In-Domain 32K BPE` (Control)** | `3.691` | `87.03%` | `62.98%` | `~0%` | `1.13297 bpb` (`375 MB` control; `1.00 GB` running) |
-| **`KinToken v2.4 (192K, pure + High-PMI compounds)`** | **`3.617`** | **`88.06%`** | **`67.85%` (+4.87%)** | **`0.0%`** | **Best of both worlds:** `2,230` high-PMI entities (`new york`, `ground truth`, `problem statement`) with BPE-beating stability across all 5 STEM domains! |
-| `KinToken v2.2 (256K, boundary-pure 1w)` | `3.609` | `88.45%` | `68.34%` (+5.36%) | `0.0%` | Pure single-word ceiling (`+9.0%` over BPE on reasoning!) |
+| **`In-Domain 32K BPE` (Control)** | `3.691` | `87.03%` | `62.98%` | `~0%` | `1.13297 bpb` (`375 MB`) / `1.02561 bpb` (`750 MB`) |
+| `KinToken v2.4 (192K, 400 MB PMI)` | `3.617` | `88.06%` | `67.85%` | `0.0%` | Skipped: 400 MB scan too small + branch-5 space leak hurt `B/tok` |
+| **`KinToken v3-c3 (256K, 15 GB 3-Pillar Champion)`** | **`3.719`** | **`88.15%` (5/5)** | **`67.96%` (5/5)** | **`0.0%`** | **10/10 Pillar-1 wins over BPE (`reasoning DiffLeft 72.98%`, `+10.06%`!), `7,306` cross-domain 2/3/4W High-PMI compounds, beats BPE & Qwen3 `B/tok` with strict single-digit `0..9`!** |
+
+> **Full Reproducible Pipeline:** See **[TOKENIZER_BUILD_PLAYBOOK.md](TOKENIZER_BUILD_PLAYBOOK.md)** for exact Windows & Linux `4× H200` build commands and automated release gates.

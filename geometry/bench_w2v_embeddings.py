@@ -46,8 +46,8 @@ def classify_sci_structural(raw_bytes: list[bytes], otypes: np.ndarray) -> np.nd
             cls[v] = 1 if (b" " in b[1:]) else 0
         elif ot == 3:
             cls[v] = 2  # SUBWORD_CASE
-        elif len(b) >= 2 and b[0] == ord("\\") and (65 <= b[1] <= 90 or 97 <= b[1] <= 122):
-            cls[v] = 3  # LaTeX macro (\begin, \frac, \alpha, \mathbb)
+        elif len(b.lstrip(b" ")) >= 2 and b.lstrip(b" ")[0] == ord("\\") and (65 <= b.lstrip(b" ")[1] <= 90 or 97 <= b.lstrip(b" ")[1] <= 122):
+            cls[v] = 3  # LaTeX macro (\begin, \frac, \alpha, \mathbb, and leading-space " \frac")
         elif all(c == 32 for c in b) or all(c in b"=!<>-+*/:&|^%" for c in b):
             cls[v] = 5  # Indentation runs & multi-char code/math operators
         elif any((65 <= c <= 90) or (97 <= c <= 122) or c == 95 for c in b):

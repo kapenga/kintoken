@@ -336,8 +336,8 @@ static void encode_raw_boundary_pure(
             emit_span(p, q);
             p = q; continue;
         }
-        // 5. Pure space/tab indentation run (stop before last space if followed by non-whitespace atom!)
-        if (c == ' ' || c == '\t') {
+        // 5. Pure multi-space / tab indentation or trailing space ONLY when NOT a single space before a non-ws atom!
+        if (!has_sp && (c == ' ' || c == '\t')) {
             size_t q = p + 1;
             while (q < b && data[q] == c) {
                 if (c == ' ' && q + 1 < b && data[q + 1] != ' ' && data[q + 1] != '\t' && data[q + 1] != '\n' && data[q + 1] != '\r') break;
@@ -346,21 +346,42 @@ static void encode_raw_boundary_pure(
             emit_span(p, q);
             p = q; continue;
         }
-        // 6. Pure newline run (\r or \n)
+        // 6. Pure newline + following indentation run (\r?\n + [ \t]*, stopping before single space of next atom!)
         if (c == '\n' || c == '\r') {
             size_t q = p + 1;
             while (q < b && (data[q] == '\n' || data[q] == '\r')) q++;
+            // Attach pure indentation immediately after a single newline (e.g. "\n    ", "\n        ", "\n\t")
+            if (q - p <= 2 && q < b && (data[q] == ' ' || data[q] == '\t')) {
+                uint8_t ic = data[q];
+                size_t r = q;
+                while (r < b && data[r] == ic && (r - q) < 16) {
+                    if (ic == ' ' && r + 1 < b && data[r + 1] != ' ' && data[r + 1] != '\t' && data[r + 1] != '\n' && data[r + 1] != '\r') break;
+                    r++;
+                }
+                if (r > q) q = r;
+            }
             emit_span(p, q);
             p = q; continue;
         }
-        // 7. UTF-8 multi-byte run (with optional leading space)
+        // 7. Clean English apostrophe contraction ('s, 't, 're, 've, 'll, 'd, 'm)
+        if (!has_sp && c == '\'' && p + 1 < b && is_ascii_lo(data[p + 1])) {
+            size_t q = p + 2;
+            if (q < b && is_ascii_lo(data[q]) && ((data[p + 1] == 'r' && data[q] == 'e') || (data[p + 1] == 'v' && data[q] == 'e') || (data[p + 1] == 'l' && data[q] == 'l'))) q++;
+            if (q == p + 3 || data[p + 1] == 's' || data[p + 1] == 't' || data[p + 1] == 'd' || data[p + 1] == 'm') {
+                if (q >= b || !is_ascii_alpha(data[q])) {
+                    emit_span(p, q);
+                    p = q; continue;
+                }
+            }
+        }
+        // 8. UTF-8 multi-byte run (with optional leading space)
         if (sc0 >= 128) {
             size_t q = s + 1;
             while (q < b && data[q] >= 128) q++;
             emit_span(p, q);
             p = q; continue;
         }
-        // 8. Pure ASCII punctuation/operator run (with optional leading space, excluding backslash before alpha)
+        // 9. Pure ASCII punctuation/operator run (with optional leading space, excluding backslash before alpha)
         size_t q = s + 1;
         while (q < b) {
             uint8_t nc = data[q];
@@ -402,9 +423,6 @@ static void encode_sci_factorized(
             bool after_brace = (!w0.has_sp && i > 0 && (data[i - 1] == '{' || data[i - 1] == '(' || data[i - 1] == '[' || data[i - 1] == '.' || data[i - 1] == '/'));
             bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs && !(boundary_pure && after_brace));
             if (needs_ortho) {
-                // Greedily extend a clean multi-word clause:
-                //   - If w0 is lower or Title: can extend with following " lowercase" words!
-                //   - If w0 is ALLCAPS: can extend ONLY with following " ALLCAPS" words!
                 bool is_caps_run = w0.all_up && (w0_len >= 2);
                 size_t run_end = w0.we;
                 sc.canon.clear();
@@ -510,13 +528,18 @@ int main(int argc, char** argv) {
     const std::vector<std::string> clean_delims = boundary_pure
         ? std::vector<std::string>{
             "\n\n", "\r\n", "\r\n\r\n", "\t\t",
+            "\n  ", "\n    ", "\n      ", "\n        ", "\n          ", "\n            ", "\n\t", "\n\t\t",
             "  ", "    ", "      ", "        ",
             " 0", " 1", " 2", " 3", " 4", " 5", " 6", " 7", " 8", " 9",
-            " (", " [", " {", " $", " =", " +", " -", " *", " /", " <", " >", " |", " &", " \"", " '", " `", " #",
-            " ==", " !=", " <=", " >=", " ->", " =>", " $(", " $[", " $$", " +=", " -=",
+            " A", " B", " C", " D", " E", " F", " G", " H", " I", " J", " K", " L", " M",
+            " N", " O", " P", " Q", " R", " S", " T", " U", " V", " W", " X", " Y", " Z",
+            " a", " b", " c", " d", " e", " f", " g", " h", " i", " j", " k", " l", " m",
+            " n", " o", " p", " q", " r", " s", " t", " u", " v", " w", " x", " y", " z",
+            "'s", "'t", "'re", "'ve", "'ll", "'d", "'m",
+            " (", " [", " {", " $", " =", " +", " -", " *", " /", " <", " >", " |", " &", " \"", " '", " `", " #", " :", " ;", " !", " ?", " ~", " ^", " %", " @", " \\",
+            " ==", " !=", " <=", " >=", " ->", " =>", " $(", " $[", " $$", " +=", " -=", " *=", " /=", " <<", " >>", " &&", " ||", " ::", " //", " /*", " **", " ...", " --", " \"\"", " ''", " ``", " ```",
             "^{", "_{", "\\{", "\\}", "\\\\", "$$",
-            "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "**", "//", "/*", "*/", "&&", "||",
-            "()", "[]", "{}", "):", "){", "}(", "][", "]:", "]$", ")$", "$(", "$[", "$,", "$.", "..", "..."
+            "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "/=", "**", "//", "/*", "*/", "&&", "||", "<<", ">>", "...", "```", "\"\"\"", "'''"
         }
         : std::vector<std::string>{
             "\n\n", "\r\n", "\r\n\r\n", "\n  ", "\n    ", "\n      ", "\n        ", "\n\t", "\t\t",

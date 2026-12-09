@@ -185,6 +185,10 @@ def main():
         ("KinToken v2.2 (256K pure 1w)", Path(r"D:\tproxy\showdown\sci_v2_1word"), "kt"),
         ("KinToken v2.3 (256K sync 2w)", Path(r"D:\tproxy\showdown\sci_v2_sync"), "kt"),
         ("KinToken v2.4 (192K PMI-comp)", Path(r"D:\tproxy\showdown\sci_v2_pmi"), "kt"),
+        ("KinToken v3-c1 (192K 15GB-PMI)", Path(r"D:\tproxy\showdown\sci_v3_c1"), "kt"),
+        ("KinToken v3-c2 (256K 15GB-PMI)", Path(r"D:\tproxy\showdown\sci_v3_c2"), "kt"),
+        ("KinToken v3-c3 (256K 3P-clean)", Path(r"D:\tproxy\showdown\sci_v3_c3"), "kt"),
+        ("KinToken v3-c4 (256K 3P+term)", Path(r"D:\tproxy\showdown\sci_v3_c4"), "kt"),
     ]
     if len(sys.argv) >= 2:
         flt = sys.argv[1]

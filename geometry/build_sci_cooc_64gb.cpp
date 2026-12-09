@@ -191,7 +191,7 @@ static void encode_raw_boundary_pure_ids(
             size_t q = s + 1; while (q < b && (is_ascii_alpha(data[q]) || is_ascii_digit(data[q]) || data[q] == '_')) q++;
             emit_span(p, q); p = q; continue;
         }
-        if (c == ' ' || c == '\t') {
+        if (!has_sp && (c == ' ' || c == '\t')) {
             size_t q = p + 1;
             while (q < b && data[q] == c) {
                 if (c == ' ' && q + 1 < b && data[q + 1] != ' ' && data[q + 1] != '\t' && data[q + 1] != '\n' && data[q + 1] != '\r') break;
@@ -201,7 +201,22 @@ static void encode_raw_boundary_pure_ids(
         }
         if (c == '\n' || c == '\r') {
             size_t q = p + 1; while (q < b && (data[q] == '\n' || data[q] == '\r')) q++;
+            if (q - p <= 2 && q < b && (data[q] == ' ' || data[q] == '\t')) {
+                uint8_t ic = data[q]; size_t r = q;
+                while (r < b && data[r] == ic && (r - q) < 16) {
+                    if (ic == ' ' && r + 1 < b && data[r + 1] != ' ' && data[r + 1] != '\t' && data[r + 1] != '\n' && data[r + 1] != '\r') break;
+                    r++;
+                }
+                if (r > q) q = r;
+            }
             emit_span(p, q); p = q; continue;
+        }
+        if (!has_sp && c == '\'' && p + 1 < b && is_ascii_lo(data[p + 1])) {
+            size_t q = p + 2;
+            if (q < b && is_ascii_lo(data[q]) && ((data[p + 1] == 'r' && data[q] == 'e') || (data[p + 1] == 'v' && data[q] == 'e') || (data[p + 1] == 'l' && data[q] == 'l'))) q++;
+            if (q == p + 3 || data[p + 1] == 's' || data[p + 1] == 't' || data[p + 1] == 'd' || data[p + 1] == 'm') {
+                if (q >= b || !is_ascii_alpha(data[q])) { emit_span(p, q); p = q; continue; }
+            }
         }
         if (sc0 >= 128) {
             size_t q = s + 1; while (q < b && data[q] >= 128) q++;
