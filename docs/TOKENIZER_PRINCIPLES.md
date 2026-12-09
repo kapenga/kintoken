@@ -62,5 +62,6 @@ Every candidate tokenizer built for KinToken must pass automated pre-training ve
 |---|---:|---:|---:|---:|---|
 | `KinToken v1 (448K, unconstrained multi)` | `5.137` | `63.82%` | `31.78%` | `15.2%` (`18.9%` arXiv) | `1.17068 bpb` (`+0.0377` vs BPE; won English, lost arXiv/reasoning) |
 | `KinToken v2.1 (256K, boundary-pure 2w Viterbi)` | `4.187` | `71.15%` | `43.60%` | `0.0%` | Fixed Pillar 2, but overlapping 2-word Viterbi still hurt Pillar 1 |
+| `KinToken v2.3 (256K, bipartite sync 2w)` | `3.930` | `78.44%` | `54.34%` | `0.0%` | Eliminated domino shifts, but merging determiner+noun still split every noun into ~10 IDs |
 | **`In-Domain 32K BPE` (Control)** | `3.691` | `87.03%` | `62.98%` | `~0%` | `1.13297 bpb` (`375 MB` control; `1.00 GB` running) |
 | **`KinToken v2.2 (256K, boundary-pure 1w)`** | `3.609` | **`88.45%`** | **`68.34%` (+5.36%)** | **`0.0%`** | Beats BPE on Pillar 1 across all 5 STEM domains (`+9.0%` on reasoning!) |
