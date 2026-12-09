@@ -51,6 +51,8 @@ KinToken is the companion language-modeling project to **Bre-Pair** (*Batched Re
 
 While we build our canonical `131K` token set with `Bre-Pair`, KinToken's grouping and I/O architecture is vocabulary-agnostic and can wrap any large clean token set.
 
+> **Tokenizer Design Manifesto:** See **[docs/TOKENIZER_PRINCIPLES.md](docs/TOKENIZER_PRINCIPLES.md)** for **The 3 Pillars of KinToken Tokenization** (*1. Parsing Stability*, *2. Structural & Semantic Boundary Alignment*, *3. Uniform Information Density & Balanced Support*) and our automated Suffix-Array Stability release gates (`scripts/eval_suffix_stability.py`).
+
 ---
 
 ## Apples-to-Apples Benchmark (`toksuite_pretraining_data`, 5 Languages)
