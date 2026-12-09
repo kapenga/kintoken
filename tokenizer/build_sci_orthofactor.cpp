@@ -284,18 +284,112 @@ static bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, Wor
     return true;
 }
 
+static void encode_raw_boundary_pure(
+    const uint8_t* data, size_t a, size_t b, const FastTrie& trie, const std::vector<float>& cost,
+    std::vector<uint32_t>& ids_out, std::vector<uint8_t>& modes_out, Scratch& sc
+) {
+    auto emit_span = [&](size_t s, size_t e) {
+        if (e <= s) return;
+        if (e - s == 1) { ids_out.push_back((uint32_t)data[s]); modes_out.push_back(0); return; }
+        trie.encode_viterbi(data + s, e - s, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
+        for (uint32_t sym : sc.raw_out) { ids_out.push_back(sym); modes_out.push_back(0); }
+    };
+    size_t p = a;
+    while (p < b) {
+        uint8_t c = data[p];
+        // Leading single space attaches cleanly to the FOLLOWING structural atom (ZERO wasted standalone ' '!)
+        bool has_sp = (c == ' ' && p + 1 < b && data[p + 1] != ' ' && data[p + 1] != '\t' && data[p + 1] != '\n' && data[p + 1] != '\r');
+        size_t s = has_sp ? (p + 1) : p;
+        uint8_t sc0 = data[s];
+
+        // 1. Single digit 0..9 (or " 0".." 9") — strict single-digit arithmetic with ZERO wasted leading space!
+        if (is_ascii_digit(sc0)) {
+            emit_span(p, s + 1);
+            p = s + 1; continue;
+        }
+        // 2. Intact LaTeX macro: \[A-Za-z]+ (or " \[A-Za-z]+")
+        if (sc0 == '\\' && s + 1 < b && is_ascii_alpha(data[s + 1])) {
+            size_t q = s + 2;
+            while (q < b && is_ascii_alpha(data[q])) q++;
+            emit_span(p, q);
+            p = q; continue;
+        }
+        // 3. Clean leading-space lowercase prose clause: (" [a-z]+")+
+        if (has_sp && is_ascii_lo(sc0)) {
+            size_t q = p;
+            int nw = 0;
+            while (q < b && data[q] == ' ' && q + 1 < b && is_ascii_lo(data[q + 1]) && nw < 24) {
+                size_t r = q + 1;
+                while (r < b && is_ascii_lo(data[r])) r++;
+                if (r < b && (is_ascii_up(data[r]) || is_ascii_digit(data[r]) || data[r] == '_')) break;
+                q = r; nw++;
+            }
+            if (q > p) {
+                emit_span(p, q);
+                p = q; continue;
+            }
+        }
+        // 4. Intact identifier / bare word: [A-Za-z_][A-Za-z0-9_]* (with optional leading space)
+        if (is_ascii_alpha(sc0) || sc0 == '_') {
+            size_t q = s + 1;
+            while (q < b && (is_ascii_alpha(data[q]) || is_ascii_digit(data[q]) || data[q] == '_')) q++;
+            emit_span(p, q);
+            p = q; continue;
+        }
+        // 5. Pure space/tab indentation run (stop before last space if followed by non-whitespace atom!)
+        if (c == ' ' || c == '\t') {
+            size_t q = p + 1;
+            while (q < b && data[q] == c) {
+                if (c == ' ' && q + 1 < b && data[q + 1] != ' ' && data[q + 1] != '\t' && data[q + 1] != '\n' && data[q + 1] != '\r') break;
+                q++;
+            }
+            emit_span(p, q);
+            p = q; continue;
+        }
+        // 6. Pure newline run (\r or \n)
+        if (c == '\n' || c == '\r') {
+            size_t q = p + 1;
+            while (q < b && (data[q] == '\n' || data[q] == '\r')) q++;
+            emit_span(p, q);
+            p = q; continue;
+        }
+        // 7. UTF-8 multi-byte run (with optional leading space)
+        if (sc0 >= 128) {
+            size_t q = s + 1;
+            while (q < b && data[q] >= 128) q++;
+            emit_span(p, q);
+            p = q; continue;
+        }
+        // 8. Pure ASCII punctuation/operator run (with optional leading space, excluding backslash before alpha)
+        size_t q = s + 1;
+        while (q < b) {
+            uint8_t nc = data[q];
+            if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == '_' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+            if (nc == '\\' && q + 1 < b && is_ascii_alpha(data[q + 1])) break;
+            q++;
+        }
+        emit_span(p, q);
+        p = q;
+    }
+}
+
 static void encode_sci_factorized(
     const uint8_t* data, size_t len, const FastTrie& trie, const std::vector<float>& cost,
     const std::vector<uint8_t>& otypes, const std::vector<Token>& toks,
-    std::vector<uint32_t>& ids_out, std::vector<uint8_t>& modes_out, Scratch& sc
+    std::vector<uint32_t>& ids_out, std::vector<uint8_t>& modes_out, Scratch& sc,
+    bool boundary_pure = false
 ) {
     ids_out.clear(); modes_out.clear();
     size_t raw_start = 0;
 
     auto flush_raw = [&](size_t raw_end) {
         if (raw_end > raw_start) {
-            trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
-            for (uint32_t sym : sc.raw_out) { ids_out.push_back(sym); modes_out.push_back(0); }
+            if (boundary_pure) {
+                encode_raw_boundary_pure(data, raw_start, raw_end, trie, cost, ids_out, modes_out, sc);
+            } else {
+                trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
+                for (uint32_t sym : sc.raw_out) { ids_out.push_back(sym); modes_out.push_back(0); }
+            }
         }
     };
 
@@ -304,10 +398,9 @@ static void encode_sci_factorized(
         WordInfo w0;
         if (scan_clean_ascii_word(data, len, i, w0)) {
             size_t w0_len = w0.we - w0.ws;
-            bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=');
-            // Only intercept words that ACTUALLY need Option-B folding (Title, ALLCAPS, or non-code NoSp lowercase);
-            // already-canonical " lowercase" runs & code expressions flow unbroken through global Viterbi!
-            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs);
+            bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=' || data[w0.we] == '}');
+            bool after_brace = (!w0.has_sp && i > 0 && (data[i - 1] == '{' || data[i - 1] == '(' || data[i - 1] == '[' || data[i - 1] == '.' || data[i - 1] == '/'));
+            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs && !(boundary_pure && after_brace));
             if (needs_ortho) {
                 // Greedily extend a clean multi-word clause:
                 //   - If w0 is lower or Title: can extend with following " lowercase" words!
@@ -387,13 +480,15 @@ static void encode_sci_factorized(
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::cerr << "Usage: build_sci_orthofactor <out_dir> <win_dir> <target_V>\n";
+        std::cerr << "Usage: build_sci_orthofactor <out_dir> <win_dir> <target_V> [--boundary-pure]\n";
         return 1;
     }
     auto t0 = std::chrono::steady_clock::now();
     std::string dir = argv[1];
     std::string win_dir = argv[2];
     uint32_t target_V = (uint32_t)std::stoul(argv[3]);
+    bool boundary_pure = (argc >= 5 && std::string(argv[4]) == "--boundary-pure");
+    std::cout << "[CONFIG] dir=" << dir << " target_V=" << target_V << " boundary_pure=" << (boundary_pure ? "ON" : "OFF") << "\n" << std::flush;
 
     // Load raw bre-pair candidates, inject 0..255 bytes + 256..319 special tokens, strip newlines & multi-digit numbers!
     auto raw_cands = load_brt(dir + "/candidates.brt");
@@ -412,14 +507,24 @@ int main(int argc, char** argv) {
         seen.insert(sp);
         toks.push_back(std::move(t));
     }
-    // Inject clean syntax-pure whitespace/LaTeX/code delimiter bigrams (ZERO word gluing!)
-    const std::vector<std::string> clean_delims = {
-        "\n\n", "\r\n", "\r\n\r\n", "\n  ", "\n    ", "\n      ", "\n        ", "\n\t", "\t\t",
-        "  ", "    ", "      ", "        ",
-        ", ", ". ", ": ", "; ", "? ", "! ", " (", " [", " {", " $", " =", " +", " -", " *", " /",
-        "^{", "_{", "):", ":\n", ",\n", ";\n", "{\n", "}\n", "(\n", ")\n", "]\n", ".\n",
-        "\\{", "\\}", "\\\\", "$$", "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "**", "//", "/*", "*/", "&&", "||"
-    };
+    const std::vector<std::string> clean_delims = boundary_pure
+        ? std::vector<std::string>{
+            "\n\n", "\r\n", "\r\n\r\n", "\t\t",
+            "  ", "    ", "      ", "        ",
+            " 0", " 1", " 2", " 3", " 4", " 5", " 6", " 7", " 8", " 9",
+            " (", " [", " {", " $", " =", " +", " -", " *", " /", " <", " >", " |", " &", " \"", " '", " `", " #",
+            " ==", " !=", " <=", " >=", " ->", " =>", " $(", " $[", " $$", " +=", " -=",
+            "^{", "_{", "\\{", "\\}", "\\\\", "$$",
+            "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "**", "//", "/*", "*/", "&&", "||",
+            "()", "[]", "{}", "):", "){", "}(", "][", "]:", "]$", ")$", "$(", "$[", "$,", "$.", "..", "..."
+        }
+        : std::vector<std::string>{
+            "\n\n", "\r\n", "\r\n\r\n", "\n  ", "\n    ", "\n      ", "\n        ", "\n\t", "\t\t",
+            "  ", "    ", "      ", "        ",
+            ", ", ". ", ": ", "; ", "? ", "! ", " (", " [", " {", " $", " =", " +", " -", " *", " /",
+            "^{", "_{", "):", ":\n", ",\n", ";\n", "{\n", "}\n", "(\n", ")\n", "]\n", ".\n",
+            "\\{", "\\}", "\\\\", "$$", "==", "!=", "<=", ">=", "->", "=>", "::", "+=", "-=", "*=", "**", "//", "/*", "*/", "&&", "||"
+        };
     for (const auto& ds : clean_delims) {
         if (seen.insert(ds).second) {
             Token t; t.bytes.assign(ds.begin(), ds.end()); t.flags = 0;
@@ -443,11 +548,15 @@ int main(int argc, char** argv) {
                 if (b.size() < 2 || b.size() > 32) continue;
             }
         }
-        // Strict single-digit rule: forbid pure-digit or leading-digit multi-char tokens ("12", " 2024", "3.14")
-        bool all_dig_sp = true;
-        for (uint8_t c : b) if (!(is_ascii_digit(c) || c == ' ')) all_dig_sp = false;
-        if (all_dig_sp && std::any_of(b.begin(), b.end(), is_ascii_digit)) continue;
-        if (is_ascii_digit(b[0]) || (b[0] == ' ' && b.size() > 1 && is_ascii_digit(b[1]))) continue;
+        // Strict single-digit rule: forbid multi-digit or digit-glued tokens ("12", " 2024", "3.14"),
+        // while allowing clean leading-space single digits (" 0".." 9") in boundary-pure mode!
+        bool is_sp_single_dig = (boundary_pure && b.size() == 2 && b[0] == ' ' && is_ascii_digit(b[1]));
+        if (!is_sp_single_dig) {
+            bool all_dig_sp = true;
+            for (uint8_t c : b) if (!(is_ascii_digit(c) || c == ' ')) all_dig_sp = false;
+            if (all_dig_sp && std::any_of(b.begin(), b.end(), is_ascii_digit)) continue;
+            if (is_ascii_digit(b[0]) || (b[0] == ' ' && b.size() > 1 && is_ascii_digit(b[1]))) continue;
+        }
         // Cap internal spaces to <= 3 (max 3-word English/STEM superword!)
         int n_sp = 0;
         for (size_t k = 1; k < b.size(); ++k) if (b[k] == ' ') n_sp++;
@@ -512,7 +621,7 @@ int main(int argc, char** argv) {
             #pragma omp for schedule(dynamic, 64)
             for (int64_t pi = 0; pi < (int64_t)panel_docs.size(); ++pi) {
                 const auto& d = tr_docs[panel_docs[pi]];
-                encode_sci_factorized(tr_raw.data() + d.byte_off, d.byte_len, trie, cost, otypes, toks, ids, modes, sc);
+                encode_sci_factorized(tr_raw.data() + d.byte_off, d.byte_len, trie, cost, otypes, toks, ids, modes, sc, boundary_pure);
                 tot_toks += ids.size();
                 for (uint32_t sym : ids) lc[sym]++;
             }
@@ -576,7 +685,7 @@ int main(int argc, char** argv) {
         uint64_t l_toks[5] = {}, l_bytes[5] = {}, mode_hist[6] = {};
         for (size_t di = 0; di < dev_docs.size(); ++di) {
             const auto& d = dev_docs[di];
-            encode_sci_factorized(dev_raw.data() + d.byte_off, d.byte_len, trie, cost, otypes, toks, ids, modes, sc);
+            encode_sci_factorized(dev_raw.data() + d.byte_off, d.byte_len, trie, cost, otypes, toks, ids, modes, sc, boundary_pure);
             dec.clear();
             for (size_t k = 0; k < ids.size(); ++k) {
                 decode_sci_mode(toks[ids[k]].bytes, otypes[ids[k]], modes[k], dec);

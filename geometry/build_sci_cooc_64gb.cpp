@@ -157,16 +157,82 @@ static inline bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t
     return true;
 }
 
+static void encode_raw_boundary_pure_ids(
+    const uint8_t* data, size_t a, size_t b, const FastTrie& trie, const std::vector<float>& cost,
+    std::vector<uint32_t>& ids_out, Scratch& sc
+) {
+    auto emit_span = [&](size_t s, size_t e) {
+        if (e <= s) return;
+        if (e - s == 1) { ids_out.push_back((uint32_t)data[s]); return; }
+        trie.encode_viterbi(data + s, e - s, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
+        ids_out.insert(ids_out.end(), sc.raw_out.begin(), sc.raw_out.end());
+    };
+    size_t p = a;
+    while (p < b) {
+        uint8_t c = data[p];
+        bool has_sp = (c == ' ' && p + 1 < b && data[p + 1] != ' ' && data[p + 1] != '\t' && data[p + 1] != '\n' && data[p + 1] != '\r');
+        size_t s = has_sp ? (p + 1) : p;
+        uint8_t sc0 = data[s];
+        if (is_ascii_digit(sc0)) { emit_span(p, s + 1); p = s + 1; continue; }
+        if (sc0 == '\\' && s + 1 < b && is_ascii_alpha(data[s + 1])) {
+            size_t q = s + 2; while (q < b && is_ascii_alpha(data[q])) q++;
+            emit_span(p, q); p = q; continue;
+        }
+        if (has_sp && is_ascii_lo(sc0)) {
+            size_t q = p; int nw = 0;
+            while (q < b && data[q] == ' ' && q + 1 < b && is_ascii_lo(data[q + 1]) && nw < 24) {
+                size_t r = q + 1; while (r < b && is_ascii_lo(data[r])) r++;
+                if (r < b && (is_ascii_up(data[r]) || is_ascii_digit(data[r]) || data[r] == '_')) break;
+                q = r; nw++;
+            }
+            if (q > p) { emit_span(p, q); p = q; continue; }
+        }
+        if (is_ascii_alpha(sc0) || sc0 == '_') {
+            size_t q = s + 1; while (q < b && (is_ascii_alpha(data[q]) || is_ascii_digit(data[q]) || data[q] == '_')) q++;
+            emit_span(p, q); p = q; continue;
+        }
+        if (c == ' ' || c == '\t') {
+            size_t q = p + 1;
+            while (q < b && data[q] == c) {
+                if (c == ' ' && q + 1 < b && data[q + 1] != ' ' && data[q + 1] != '\t' && data[q + 1] != '\n' && data[q + 1] != '\r') break;
+                q++;
+            }
+            emit_span(p, q); p = q; continue;
+        }
+        if (c == '\n' || c == '\r') {
+            size_t q = p + 1; while (q < b && (data[q] == '\n' || data[q] == '\r')) q++;
+            emit_span(p, q); p = q; continue;
+        }
+        if (sc0 >= 128) {
+            size_t q = s + 1; while (q < b && data[q] >= 128) q++;
+            emit_span(p, q); p = q; continue;
+        }
+        size_t q = s + 1;
+        while (q < b) {
+            uint8_t nc = data[q];
+            if (nc >= 128 || is_ascii_alpha(nc) || is_ascii_digit(nc) || nc == '_' || nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r') break;
+            if (nc == '\\' && q + 1 < b && is_ascii_alpha(data[q + 1])) break;
+            q++;
+        }
+        emit_span(p, q); p = q;
+    }
+}
+
 static void encode_sci_ids_only(
     const uint8_t* data, size_t len, const FastTrie& trie, const std::vector<float>& cost,
-    const std::vector<uint8_t>& otypes, std::vector<uint32_t>& ids_out, Scratch& sc
+    const std::vector<uint8_t>& otypes, std::vector<uint32_t>& ids_out, Scratch& sc,
+    bool boundary_pure = false
 ) {
     ids_out.clear();
     size_t raw_start = 0;
     auto flush_raw = [&](size_t raw_end) {
         if (raw_end > raw_start) {
-            trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
-            ids_out.insert(ids_out.end(), sc.raw_out.begin(), sc.raw_out.end());
+            if (boundary_pure) {
+                encode_raw_boundary_pure_ids(data, raw_start, raw_end, trie, cost, ids_out, sc);
+            } else {
+                trie.encode_viterbi(data + raw_start, raw_end - raw_start, cost, sc.raw_out, sc.dp, sc.pp, sc.pt);
+                ids_out.insert(ids_out.end(), sc.raw_out.begin(), sc.raw_out.end());
+            }
         }
     };
     size_t i = 0;
@@ -174,8 +240,9 @@ static void encode_sci_ids_only(
         WordInfo w0;
         if (scan_clean_ascii_word(data, len, i, w0)) {
             size_t w0_len = w0.we - w0.ws;
-            bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=');
-            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs);
+            bool is_code_lhs = (w0.we < len) && (data[w0.we] == '.' || data[w0.we] == '(' || data[w0.we] == '[' || data[w0.we] == ':' || data[w0.we] == '=' || data[w0.we] == '}');
+            bool after_brace = (!w0.has_sp && i > 0 && (data[i - 1] == '{' || data[i - 1] == '(' || data[i - 1] == '[' || data[i - 1] == '.' || data[i - 1] == '/'));
+            bool needs_ortho = (w0.title && w0_len >= 2) || (w0.all_up && w0_len >= 2) || (!w0.has_sp && w0.all_lo && w0_len >= 2 && !is_code_lhs && !(boundary_pure && after_brace));
             if (needs_ortho) {
                 bool is_caps_run = w0.all_up && (w0_len >= 2);
                 size_t run_end = w0.we;
@@ -254,17 +321,21 @@ struct CompactMap {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "Usage: build_sci_cooc_64gb <tok_dir> <sci_64gb_lang_dir> [dump_gb_per_domain=2.0] [prefix=cooc64g]\n";
+        std::cerr << "Usage: build_sci_cooc_64gb <tok_dir> <sci_64gb_lang_dir> [dump_gb_per_domain=2.0] [prefix=cooc64g] [max_gb_per_dom=999] [--boundary-pure]\n";
         return 1;
     }
     std::string dir = argv[1];
     std::string lang_root = argv[2];
     double dump_gb_dom = (argc >= 4) ? std::atof(argv[3]) : 2.0;
     std::string prefix = (argc >= 5) ? argv[4] : "cooc64g";
+    double max_gb_dom = (argc >= 6 && argv[5][0] != '-') ? std::atof(argv[5]) : 999.0;
+    bool boundary_pure = false;
+    for (int ai = 3; ai < argc; ++ai) if (std::string(argv[ai]) == "--boundary-pure") boundary_pure = true;
 
     auto t0 = std::chrono::steady_clock::now();
     int n_threads = omp_get_max_threads();
-    std::cout << "[SCI-COOC-64GB] threads=" << n_threads << " dir=" << dir << " dump_gb_dom=" << dump_gb_dom << "\n" << std::flush;
+    std::cout << "[SCI-COOC-64GB] threads=" << n_threads << " dir=" << dir << " dump_gb_dom=" << dump_gb_dom
+              << " max_gb_dom=" << max_gb_dom << " boundary_pure=" << (boundary_pure ? "ON" : "OFF") << "\n" << std::flush;
 
     auto toks = load_brt(dir + "/vocab.brt");
     auto cost = load_vec<float>(dir + "/unigram_cost.f32");
@@ -330,9 +401,10 @@ int main(int argc, char** argv) {
         if (!fin) { std::cerr << "[WARN] Missing " << path << "\n"; continue; }
         uint64_t dom_bytes = 0;
         uint64_t dump_cap = (uint64_t)(dump_gb_dom * 1e9);
+        uint64_t max_dom_cap = (uint64_t)(max_gb_dom * 1e9);
         auto td0 = std::chrono::steady_clock::now();
 
-        while (fin) {
+        while (fin && dom_bytes < max_dom_cap) {
             fin.read((char*)raw_buf.data(), (std::streamsize)CHUNK_BYTES);
             size_t got = (size_t)fin.gcount();
             if (got == 0) break;
@@ -374,7 +446,7 @@ int main(int argc, char** argv) {
                             while (nl > p + 512 && raw_buf[nl - 1] != '\n') nl--;
                             if (nl > p + 512) e = nl;
                         }
-                        encode_sci_ids_only(raw_buf.data() + p, e - p, trie, cost, otypes, ids, sc);
+                        encode_sci_ids_only(raw_buf.data() + p, e - p, trie, cost, otypes, ids, sc, boundary_pure);
                         size_t L = ids.size();
                         chunk_toks += L;
                         if (do_dump) {
