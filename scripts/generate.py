@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "model"))
 
 from utils import load_brt_bytes_u32
-from ward_cluster_lm import WardClusterLM, apply_rope
+from ward_cluster_lm import WardClusterLM, apply_rope, build_concept_detail_groups
 from ward_engram import _hash_ngram
 
 
@@ -355,6 +355,7 @@ class KinTokenGenerator:
         self._eng_key_to_idx = {k: i for i, k in enumerate(self._eng_keys)}
         self._delta_keys = tuple(model.delta_gates.keys()) if getattr(model, "delta_gates", None) is not None else ()
         self._delta_key_to_idx = {k: i for i, k in enumerate(self._delta_keys)}
+        self._async_taps = tuple(getattr(model, "async_bus_taps", ()))
         self._kv_share_src = tuple(getattr(model, "kv_share_src", [-1] * model.n_layers))
         self._is_global_layer = tuple(getattr(model, "is_global_layer", [True] * model.n_layers))
 
@@ -435,6 +436,7 @@ class KinTokenGenerator:
         is_global_layer = self._is_global_layer
         eng_key_to_idx = self._eng_key_to_idx
         use_gqa = (H_kv != H)
+        async_pending = {}
 
         for li, blk in enumerate(m.blocks):
             if li > 0 and (li % m.blk_size == 0):
@@ -502,6 +504,19 @@ class KinTokenGenerator:
                 is_start = (pos_idx == 0)
                 x, new_ds = dg.forward_step(x, delta_states[di], is_doc_start=is_start)
                 delta_states[di].copy_(new_ds)
+
+            if m.async_specialists is not None:
+                for ti, (l_send, l_recv) in enumerate(self._async_taps):
+                    if l_recv == li and ti in async_pending:
+                        x = m.async_specialists[ti].merge_bus(x, async_pending.pop(ti))
+                for ti, (l_send, l_recv) in enumerate(self._async_taps):
+                    if l_send == li:
+                        z_b = m.async_specialists[ti].encode_bus(x)
+                        d_b = m.async_specialists[ti].specialist_forward(z_b)
+                        if l_recv == li:
+                            x = m.async_specialists[ti].merge_bus(x, d_b)
+                        else:
+                            async_pending[ti] = d_b
 
         block_states.append(x)
         x = m.attn_res.mix(len(block_states) - 2, [s.unsqueeze(1) for s in block_states]).squeeze(1)
@@ -605,8 +620,12 @@ class KinTokenGenerator:
             ctx_parts = [h_core, c_emb, prev_det.to(dt)]
             if m.engram_det_proj is not None and e_ngram is not None:
                 ctx_parts.append(m.engram_det_proj(e_ngram.to(dt)))
-            u, g = m.det_ctx_w13(torch.cat(ctx_parts, dim=-1)).chunk(2, dim=-1)
-            q_det = m.det_ctx_norm(m.det_ctx_w2(F.silu(u) * g)).float()  # [1, d_leaf]
+            det_in = torch.cat(ctx_parts, dim=-1)
+            u, g = m.det_ctx_w13(det_in).chunk(2, dim=-1)
+            q_raw = m.det_ctx_w2(F.silu(u) * g)
+            if getattr(m, "leaf_detail_experts", None) is not None:
+                q_raw = q_raw + m.leaf_detail_experts(det_in, m.concept_detail_groups[c_t])
+            q_det = m.det_ctx_norm(q_raw).float()  # [1, d_leaf]
             cand_ids = m.cluster_members[c_id, :k_c]  # [k_c]
             K_mat = self.W_leaf_all[cand_ids].float()  # [k_c, d_leaf]
             logits_l = (K_mat @ q_det[0]) * (1.0 / math.sqrt(float(m.d_leaf)))
@@ -850,7 +869,9 @@ def load_model_from_ckpt(ckpt_path: Path, data_dir: Path):
         cut_p = data_dir / "cut_winner.pt"
     cut = torch.load(cut_p, map_location="cpu", weights_only=False)
     extras = torch.load(data_dir / a.get("extras", "extras_emb_ppmi_svd.pt"), map_location="cpu", weights_only=False)
-    f4, l4, blen, _ = load_brt_bytes_u32(data_dir / a.get("brt", "vocab.brt"))
+    f4, l4, blen, raw_b = load_brt_bytes_u32(data_dir / a.get("brt", "vocab.brt"))
+    c_detail_grp = build_concept_detail_groups(cut, raw_b) if a.get("leaf_experts", False) else None
+    async_taps = tuple(tuple(int(z) for z in p.split(":")) for p in str(a.get("async_bus_taps", "")).split(",") if p.strip())
     V = int(geom["V"])
     ot = torch.from_numpy(np.fromfile(data_dir / "tok_ortho_type.u8", dtype=np.uint8).copy()) if a.get("ortho_factor", False) else None
     olp = torch.from_numpy(np.fromfile(data_dir / "tok_mode_logprior.f32", dtype=np.float32).reshape(V, 6).copy()) if a.get("ortho_factor", False) else None
@@ -885,6 +906,13 @@ def load_model_from_ckpt(ckpt_path: Path, data_dir: Path):
         delta_layers=tuple(int(x) for x in str(a.get("delta_layers", "")).split(",") if x.strip()),
         delta_heads=a.get("delta_heads", 4),
         delta_dim=a.get("delta_dim", 32),
+        delta_kdim=a.get("delta_kdim", 0),
+        async_bus_taps=async_taps,
+        async_bus_dim=a.get("async_bus_dim", 128),
+        async_bus_experts=a.get("async_bus_experts", 4),
+        async_bus_hexp=a.get("async_bus_hexp", 1024),
+        concept_detail_groups=c_detail_grp,
+        leaf_expert_rank=a.get("leaf_expert_rank", 96),
     )
     model.load_state_dict(ck["model"], strict=True)
     return model, ck

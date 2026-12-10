@@ -49,11 +49,22 @@ if _igma_root.exists() and str(_igma_root) not in sys.path:
     sys.path.insert(0, str(_igma_root))
 try:
     from igma.specialists.delta_memory import FastWeightDeltaMemory
+    from igma.specialists.async_bus_expert import AsyncThinBusSpecialist
+    from igma.specialists.leaf_detail_experts import ConceptGroupLeafExperts, build_concept_detail_groups
 except ImportError:
     try:
         from delta_memory import FastWeightDeltaMemory
     except ImportError:
         FastWeightDeltaMemory = None
+    try:
+        from async_bus_expert import AsyncThinBusSpecialist
+    except ImportError:
+        AsyncThinBusSpecialist = None
+    try:
+        from leaf_detail_experts import ConceptGroupLeafExperts, build_concept_detail_groups
+    except ImportError:
+        ConceptGroupLeafExperts = None
+        build_concept_detail_groups = None
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -440,6 +451,13 @@ class WardClusterLM(nn.Module):
         delta_layers: tuple = (),
         delta_heads: int = 4,
         delta_dim: int = 32,
+        delta_kdim: int = 0,
+        async_bus_taps: tuple = (),
+        async_bus_dim: int = 128,
+        async_bus_experts: int = 4,
+        async_bus_hexp: int = 1024,
+        concept_detail_groups: torch.Tensor = None,
+        leaf_expert_rank: int = 96,
         max_seq: int = 1024,
     ):
         super().__init__()
@@ -480,6 +498,9 @@ class WardClusterLM(nn.Module):
         self.delta_layers = tuple(int(x) for x in delta_layers)
         self.delta_heads = int(delta_heads)
         self.delta_dim = int(delta_dim)
+        self.delta_kdim = int(delta_kdim) if (delta_kdim and delta_kdim > 0) else int(delta_dim)
+        self.async_bus_taps = tuple((int(a), int(b)) for a, b in async_bus_taps)
+        self.use_leaf_experts = (concept_detail_groups is not None)
         self._flex_fn = None
         if self.use_flex_attn:
             from torch.nn.attention.flex_attention import flex_attention
@@ -664,20 +685,33 @@ class WardClusterLM(nn.Module):
             self.engram_det_proj = None
 
         # =====================================================================
-        # PART 3B: IGMA FastWeightDeltaMemory Specialist (O(1) Associative In-Doc Binding!)
+        # PART 3B: IGMA FastWeightDeltaMemory & Staggered AsyncThinBusSpecialists
         # =====================================================================
         if len(self.delta_layers) > 0:
             assert FastWeightDeltaMemory is not None, "FastWeightDeltaMemory not found (ensure igma repo or delta_memory.py is on path!)"
             self.delta_gates = nn.ModuleDict({
                 str(li): FastWeightDeltaMemory(
                     d_model=d_model, n_heads=self.delta_heads,
-                    d_k=self.delta_dim, d_v=self.delta_dim,
-                    chunk_size=64, init_gate=0.05,
+                    d_k=self.delta_kdim, d_v=self.delta_dim,
+                    d_bus=128, chunk_size=64, init_gate=0.05,
                 )
                 for li in self.delta_layers
             })
         else:
             self.delta_gates = None
+
+        if len(self.async_bus_taps) > 0:
+            assert AsyncThinBusSpecialist is not None, "AsyncThinBusSpecialist not found!"
+            self.async_specialists = nn.ModuleList([
+                AsyncThinBusSpecialist(
+                    d_model=d_model, d_bus=async_bus_dim,
+                    n_experts=async_bus_experts, top_k=2,
+                    h_exp=async_bus_hexp, init_gate=0.05,
+                )
+                for _ in self.async_bus_taps
+            ])
+        else:
+            self.async_specialists = None
 
         # Optional Stack-Native S=2,048 Super-Cluster Multi-Token Prediction (t+2..t+1+K, zero inference cost!)
         if self.super_mtp > 0:
@@ -712,6 +746,15 @@ class WardClusterLM(nn.Module):
         self.det_ctx_w13 = nn.Linear(det_ctx_in, 2 * d_model, bias=False)
         self.det_ctx_w2 = nn.Linear(d_model, d_leaf, bias=False)
         self.det_ctx_norm = RMSNorm(d_leaf)
+        if self.use_leaf_experts:
+            assert ConceptGroupLeafExperts is not None, "ConceptGroupLeafExperts not found!"
+            self.register_buffer("concept_detail_groups", concept_detail_groups.long())
+            self.leaf_detail_experts = ConceptGroupLeafExperts(
+                in_dim=det_ctx_in, d_leaf=d_leaf, n_groups=4, rank=int(leaf_expert_rank),
+            )
+        else:
+            self.concept_detail_groups = None
+            self.leaf_detail_experts = None
 
         # Geometric/Orthographic/UTF-8 Leaf Key Encoder (shared across all 530K leaves!)
         self.leaf_key_w13 = nn.Linear(leaf_raw_dim, 2 * d_leaf, bias=False)
@@ -924,6 +967,7 @@ class WardClusterLM(nn.Module):
             doc_masks = _precompute_doc_masks(doc_ids, S, dt)
             block_states = [x_core]
             kv_bank = [None] * len(self.blocks)
+            async_pending = {}  # tap_idx -> delta_bus packet computed asynchronously from L_send!
             for li, blk in enumerate(self.blocks):
                 if li > 0 and (li % self.blk_size == 0):
                     block_states.append(x)
@@ -943,6 +987,19 @@ class WardClusterLM(nn.Module):
                     x = self.engram_gates[str(li)](x, e_ngram, doc_ids=doc_ids, doc_masks=doc_masks)
                 if self.delta_gates is not None and str(li) in self.delta_gates:
                     x = self.delta_gates[str(li)](x, doc_ids=doc_ids)
+                if self.async_specialists is not None:
+                    # Merge any async specialist whose L_recv == li BEFORE sending from L_send == li
+                    for ti, (l_send, l_recv) in enumerate(self.async_bus_taps):
+                        if l_recv == li and ti in async_pending:
+                            x = self.async_specialists[ti].merge_bus(x, async_pending.pop(ti))
+                    for ti, (l_send, l_recv) in enumerate(self.async_bus_taps):
+                        if l_send == li:
+                            z_bus = self.async_specialists[ti].encode_bus(x)
+                            delta_bus = self.async_specialists[ti].specialist_forward(z_bus)
+                            if l_recv == li:
+                                x = self.async_specialists[ti].merge_bus(x, delta_bus)
+                            else:
+                                async_pending[ti] = delta_bus
             block_states.append(x)
             x = self.attn_res.mix(len(block_states) - 2, block_states)
         else:
@@ -1045,7 +1102,10 @@ class WardClusterLM(nn.Module):
             ctx_parts.append(self.engram_det_proj(e_ngram[bi, ti].to(dt)))
         det_in = torch.cat(ctx_parts, dim=-1)
         u, g = self.det_ctx_w13(det_in).chunk(2, dim=-1)
-        q_det = self.det_ctx_norm(self.det_ctx_w2(F.silu(u) * g)).float()  # [N, d_leaf]
+        q_raw = self.det_ctx_w2(F.silu(u) * g)
+        if self.leaf_detail_experts is not None:
+            q_raw = q_raw + self.leaf_detail_experts(det_in, self.concept_detail_groups[c_sel])
+        q_det = self.det_ctx_norm(q_raw).float()  # [N, d_leaf]
 
         # Trim K to actual max cluster size in this batch for extra speed!
         k_max_b = int(k_c[bi, ti].max().item())
@@ -1258,7 +1318,7 @@ def verify_zero_leak_cpu(model: WardClusterLM, data_dir: Path, device):
     # Temporarily perturb zero-init weights so EVERY path (incl. OrthoMode, InDocCopy & v2 heads!) is tested non-trivially!
     saved = {}
     for nm, p in model.named_parameters():
-        if any(k in nm for k in ("canon_", "attn_res.queries", "emb_tok_low", "emb_tok_id", "leaf_out_u", "mem_gain", "ortho_w2", "ortho_tok_delta", "copy_c_gate", "copy_l_gate", "delta_gates.")):
+        if any(k in nm for k in ("canon_", "attn_res.queries", "emb_tok_low", "emb_tok_id", "leaf_out_u", "mem_gain", "ortho_w2", "ortho_tok_delta", "copy_c_gate", "copy_l_gate", "delta_gates.", "async_specialists.", "leaf_detail_experts.")):
             saved[nm] = p.data.clone()
             torch.manual_seed(123)
             p.data.add_(torch.randn_like(p.data) * 0.5)
@@ -1508,7 +1568,14 @@ def main():
     ap.add_argument("--compile", action="store_true", help="torch.compile ModernRoPE blocks on CUDA after CPU fp32 zero-leak gate")
     ap.add_argument("--delta-layers", type=str, default="", help="IGMA FastWeightDeltaMemory injection layers (e.g. '2,7')")
     ap.add_argument("--delta-heads", type=int, default=4, help="IGMA FastWeightDeltaMemory heads per injection layer")
-    ap.add_argument("--delta-dim", type=int, default=32, help="IGMA FastWeightDeltaMemory key/value dim per head")
+    ap.add_argument("--delta-dim", type=int, default=32, help="IGMA FastWeightDeltaMemory value dim per head")
+    ap.add_argument("--delta-kdim", type=int, default=0, help="IGMA FastWeightDeltaMemory key dim per head (0 = match delta-dim)")
+    ap.add_argument("--async-bus-taps", type=str, default="", help="IGMA Staggered AsyncThinBusSpecialist taps 'send:recv,...' (e.g. '2:6,6:10')")
+    ap.add_argument("--async-bus-dim", type=int, default=128, help="IGMA Thin-Bus bottleneck dim (128 = 256 B/tok in bf16)")
+    ap.add_argument("--async-bus-experts", type=int, default=4, help="Experts per AsyncThinBusSpecialist")
+    ap.add_argument("--async-bus-hexp", type=int, default=1024, help="SwiGLU hidden dim per AsyncThinBusSpecialist expert")
+    ap.add_argument("--leaf-experts", action="store_true", help="Enable G=4 Concept-Group Partitioned Detail Sub-NNs in Level-2 Leaf Head")
+    ap.add_argument("--leaf-expert-rank", type=int, default=96, help="Bottleneck rank per ConceptGroupLeafExpert")
     ap.add_argument("--use-muon", action="store_true")
     ap.add_argument("--muon-lr", type=float, default=2.0e-3)
     ap.add_argument("--lr", type=float, default=2.0e-3)
@@ -1536,7 +1603,9 @@ def main():
     geom = torch.load(args.data_dir / args.geom, map_location="cpu", weights_only=False)
     cut = torch.load(args.data_dir / args.cut, map_location="cpu", weights_only=False)
     extras = torch.load(args.data_dir / args.extras, map_location="cpu", weights_only=False)
-    f4, l4, blen, _ = load_brt_bytes_u32(args.data_dir / args.brt)
+    f4, l4, blen, raw_b = load_brt_bytes_u32(args.data_dir / args.brt)
+    c_detail_grp = build_concept_detail_groups(cut, raw_b) if args.leaf_experts else None
+    async_taps = tuple(tuple(int(z) for z in p.split(":")) for p in args.async_bus_taps.split(",") if p.strip())
 
     soft_proto = torch.load(args.data_dir / args.moe_soft_proto, map_location="cpu", weights_only=False) if args.moe_soft_proto else None
     if args.ortho_factor:
@@ -1585,6 +1654,13 @@ def main():
         delta_layers=tuple(int(x) for x in args.delta_layers.split(",") if x.strip()),
         delta_heads=args.delta_heads,
         delta_dim=args.delta_dim,
+        delta_kdim=args.delta_kdim,
+        async_bus_taps=async_taps,
+        async_bus_dim=args.async_bus_dim,
+        async_bus_experts=args.async_bus_experts,
+        async_bus_hexp=args.async_bus_hexp,
+        concept_detail_groups=c_detail_grp,
+        leaf_expert_rank=args.leaf_expert_rank,
     ).to(device)
 
     n_tot = sum(p.numel() for p in model.parameters())
@@ -1610,6 +1686,9 @@ def main():
         if model.delta_gates is not None:
             for k in model.delta_gates:
                 model.delta_gates[k].compile(dynamic=True)
+        if model.async_specialists is not None:
+            for sp in model.async_specialists:
+                sp.compile(dynamic=True)
 
     toks_mm = np.fromfile(args.data_dir / "train3gb_toks.u32", dtype=np.uint32)
     modes_mm = np.fromfile(args.data_dir / "train3gb_mode.u8", dtype=np.uint8) if args.ortho_factor else None
