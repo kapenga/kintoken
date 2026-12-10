@@ -289,6 +289,7 @@ class WhiteMatterBackbone(nn.Module):
         use_moe: bool = True,
         moe_experts: int = 8,
         moe_topk: int = 2,
+        ckpt_mode: str = "first",
     ):
         super().__init__()
         self.d_model = d_model
@@ -300,6 +301,7 @@ class WhiteMatterBackbone(nn.Module):
         self.num_passes = max(1, num_passes)
         self.num_grad_passes = min(max(1, num_grad_passes), self.num_passes)
         self.cyclic_groups = max(1, cyclic_groups)
+        self.ckpt_mode = ckpt_mode
 
         self.kv_pool = WhiteMatterKVPool(
             d_model=d_model,
@@ -402,23 +404,28 @@ class WhiteMatterBackbone(nn.Module):
         else:
             K_pool, V_pool = self.kv_pool.project_init(x_core, cos, sin)
 
-        # 3. Differentiated cyclic passes (functional index_copy + per-group activation checkpointing!)
-        # Freeze MoE load-balancing bias INSIDE the checkpointed closure so BOTH forward & backward recomputation stay identical!
-        use_ckpt = self.training and torch.is_grad_enabled()
+        # 3. Differentiated cyclic passes (functional index_copy + configurable activation checkpointing!)
+        # ckpt_mode: "all" (lowest VRAM), "first" (checkpoint non-final grad passes only), "none" (fastest!)
         out_groups: list[torch.Tensor] = []
         for p_idx in range(n_grad):
             is_last_pass = (p_idx == n_grad - 1)
+            use_ckpt = self.training and torch.is_grad_enabled() and (
+                self.ckpt_mode == "all" or (self.ckpt_mode == "first" and not is_last_pass)
+            )
             for g in range(G):
                 pos_g = groups[g]
                 x_g = x_core.index_select(1, pos_g)
                 need_kv = not (is_last_pass and g == G - 1)
                 if use_ckpt:
+                    _use_amp = x_core.is_cuda and torch.is_autocast_enabled("cuda")
+                    _amp_dt = torch.get_autocast_dtype("cuda") if _use_amp else x_core.dtype
                     def _fn(xg, kp, vp, cg=cos_groups[g], sg=sin_groups[g], pg=pos_g, nk=need_kv):
                         for ly in self.layers:
                             if ly.moe is not None:
                                 ly.moe._freeze_bias = True
                         try:
-                            hg, kg, vg, _ = self._run_group(xg, kp, vp, cg, sg, pg, doc_ids, project_kv=nk)
+                            with torch.amp.autocast("cuda", enabled=_use_amp, dtype=_amp_dt, cache_enabled=False):
+                                hg, kg, vg, _ = self._run_group(xg, kp, vp, cg, sg, pg, doc_ids, project_kv=nk)
                         finally:
                             for ly in self.layers:
                                 if ly.moe is not None:
@@ -428,9 +435,20 @@ class WhiteMatterBackbone(nn.Module):
                         return hg, xg.new_empty(0), xg.new_empty(0)
                     h_g, K_g, V_g = _ckpt.checkpoint(_fn, x_g, K_pool, V_pool, use_reentrant=False)
                 else:
-                    h_g, K_g, V_g, _ = self._run_group(
-                        x_g, K_pool, V_pool, cos_groups[g], sin_groups[g], pos_g, doc_ids, project_kv=need_kv
-                    )
+                    # Freeze bias on non-final passes so MoE load balance updates cleanly once per step!
+                    if self.training and not is_last_pass:
+                        for ly in self.layers:
+                            if ly.moe is not None:
+                                ly.moe._freeze_bias = True
+                    try:
+                        h_g, K_g, V_g, _ = self._run_group(
+                            x_g, K_pool, V_pool, cos_groups[g], sin_groups[g], pos_g, doc_ids, project_kv=need_kv
+                        )
+                    finally:
+                        if self.training and not is_last_pass:
+                            for ly in self.layers:
+                                if ly.moe is not None:
+                                    ly.moe._freeze_bias = False
                 if need_kv:
                     K_pool = K_pool.index_copy(3, pos_g, K_g)
                     V_pool = V_pool.index_copy(3, pos_g, V_g)

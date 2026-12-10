@@ -391,6 +391,7 @@ class WardClusterLM(nn.Module):
         wm_passes: int = 3,
         wm_grad_passes: int = 2,
         wm_cyclic_groups: int = 8,
+        wm_ckpt: str = "first",
         max_seq: int = 1024,
     ):
         super().__init__()
@@ -525,7 +526,7 @@ class WardClusterLM(nn.Module):
                 num_kv_channels=wm_kv_channels,
                 n_kv_heads=(wm_kv_heads if wm_kv_heads > 0 else n_heads),
                 num_passes=wm_passes, num_grad_passes=wm_grad_passes,
-                cyclic_groups=wm_cyclic_groups,
+                cyclic_groups=wm_cyclic_groups, ckpt_mode=wm_ckpt,
                 ffn_mult=2.75, use_moe=self.use_moe, moe_experts=moe_experts, moe_topk=moe_topk,
             )
             self.blocks = nn.ModuleList()
@@ -1344,6 +1345,7 @@ def main():
     ap.add_argument("--wm-passes", type=int, default=3, help="Total cyclic passes (default 3 = 1 detached + 2 grad)")
     ap.add_argument("--wm-grad-passes", type=int, default=2, help="Number of differentiated cyclic passes")
     ap.add_argument("--wm-cyclic-groups", type=int, default=8, help="Interleaved cyclic token groups G")
+    ap.add_argument("--wm-ckpt", type=str, default="first", choices=["all", "first", "none"], help="WhiteMatter activation checkpointing mode")
     ap.add_argument("--use-muon", action="store_true")
     ap.add_argument("--muon-lr", type=float, default=2.0e-3)
     ap.add_argument("--lr", type=float, default=2.0e-3)
@@ -1410,6 +1412,7 @@ def main():
         wm_passes=args.wm_passes,
         wm_grad_passes=args.wm_grad_passes,
         wm_cyclic_groups=args.wm_cyclic_groups,
+        wm_ckpt=args.wm_ckpt,
     ).to(device)
 
     n_tot = sum(p.numel() for p in model.parameters())
