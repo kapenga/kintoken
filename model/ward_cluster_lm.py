@@ -81,30 +81,43 @@ def _doc_causal_conv4(x: torch.Tensor, w: torch.Tensor, doc_ids: torch.Tensor = 
 
 
 class ModernRoPEBlock(nn.Module):
-    """2025-2026 Transformer Block: QK-Norm + ResFormer Value Residual + Canon-A 4-tap Causal Conv + SwiGLU."""
+    """2025-2026 Transformer Block: QK-Norm + GQA + 1-Pass KV Sharing + ResFormer Value Residual + Canon-A/B + MoE."""
 
     def __init__(self, d_model: int, n_heads: int, ffn_mult: float = 2.75, use_canon: bool = True,
                  is_first: bool = False, use_moe: bool = False, moe_experts: int = 8,
-                 moe_topk: int = 2, use_ward_prior: bool = True):
+                 moe_topk: int = 2, use_ward_prior: bool = True,
+                 n_kv_heads: int = 0, share_kv: bool = False, use_grouped_mm: bool = False):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
+        self.n_kv_heads = n_kv_heads if (n_kv_heads and n_kv_heads > 0) else n_heads
+        assert n_heads % self.n_kv_heads == 0, f"n_heads={n_heads} must be divisible by n_kv_heads={self.n_kv_heads}"
         self.dh = d_model // n_heads
         self.use_canon = use_canon
         self.is_first = is_first
         self.use_moe = use_moe
+        self.share_kv = bool(share_kv)
 
         self.n1 = RMSNorm(d_model)
-        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
-        self.q_norm = RMSNorm(self.dh)
-        self.k_norm = RMSNorm(self.dh)
-        self.wo = nn.Linear(d_model, d_model, bias=False)
-
-        if not is_first:
-            # Per-head ResFormer value residual weight: sigmoid(-1.73) ~ 0.15 at init
-            self.v_res_logit = nn.Parameter(torch.full((1, n_heads, 1, 1), -1.73))
-        else:
+        if self.share_kv:
+            # 1-pass CLA / YOCO consumer layer: reuses (k, v) from an earlier producer layer -> 0 K/V compute & 0 KV cache!
+            self.qkv = None
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.q_norm = RMSNorm(self.dh)
+            self.k_norm = None
             self.v_res_logit = None
+        else:
+            kv_dim = self.n_kv_heads * self.dh
+            self.qkv = nn.Linear(d_model, d_model + 2 * kv_dim, bias=False)
+            self.q_proj = None
+            self.q_norm = RMSNorm(self.dh)
+            self.k_norm = RMSNorm(self.dh)
+            if not is_first:
+                # Per-KV-head ResFormer value residual weight: sigmoid(-1.73) ~ 0.15 at init
+                self.v_res_logit = nn.Parameter(torch.full((1, self.n_kv_heads, 1, 1), -1.73))
+            else:
+                self.v_res_logit = None
+        self.wo = nn.Linear(d_model, d_model, bias=False)
 
         if use_canon:
             self.canon_a = nn.Parameter(torch.zeros(4, d_model))
@@ -124,7 +137,8 @@ class ModernRoPEBlock(nn.Module):
             h_routed_tot = max(256, int(round(d_model * 1.6 / 64.0)) * 64)
             h_ex = max(128, (h_routed_tot // max(1, moe_topk) // 64) * 64)
             self.moe = WardMoEFFN(d_model, n_experts=moe_experts, top_k=moe_topk,
-                                  h_shared=h_sh, h_exp=h_ex, use_ward_prior=use_ward_prior)
+                                  h_shared=h_sh, h_exp=h_ex, use_ward_prior=use_ward_prior,
+                                  use_grouped_mm=use_grouped_mm)
             self.w13 = None
             self.w2 = None
         else:
@@ -135,29 +149,42 @@ class ModernRoPEBlock(nn.Module):
 
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                 attn_mask=None, doc_ids=None, doc_masks=None, v0: torch.Tensor = None,
-                ward_ema: torch.Tensor = None, prev_b: torch.Tensor = None):
+                ward_ema: torch.Tensor = None, prev_b: torch.Tensor = None,
+                shared_kv: tuple = None, block_mask=None, flex_fn=None):
         B, S, D = x.shape
         h = self.n1(x)
         if self.canon_a is not None:
             h = _doc_causal_conv4(h, self.canon_a, doc_ids=doc_ids, doc_masks=doc_masks)
-        q, k, v = self.qkv(h).chunk(3, dim=-1)
-        q = q.view(B, S, self.n_heads, self.dh).transpose(1, 2)
-        k = k.view(B, S, self.n_heads, self.dh).transpose(1, 2)
-        v = v.view(B, S, self.n_heads, self.dh).transpose(1, 2)
-        q = apply_rope(self.q_norm(q), cos, sin)
-        k = apply_rope(self.k_norm(k), cos, sin)
 
-        if self.is_first:
-            v_out0 = v
-        else:
+        if self.share_kv:
+            assert shared_kv is not None, "share_kv=True block requires shared_kv=(k, v) from producer layer!"
+            q = self.q_proj(h).view(B, S, self.n_heads, self.dh).transpose(1, 2)
+            k, v = shared_kv
+            q = apply_rope(self.q_norm(q), cos.to(q.dtype), sin.to(q.dtype)).to(v.dtype)
             v_out0 = v0
-            lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
-            v = (1.0 - lam) * v + lam * v0
-
-        if attn_mask is None:
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         else:
-            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False)
+            kv_dim = self.n_kv_heads * self.dh
+            qkv = self.qkv(h)
+            q, k, v = qkv.split((D, kv_dim, kv_dim), dim=-1)
+            q = q.view(B, S, self.n_heads, self.dh).transpose(1, 2)
+            k = k.view(B, S, self.n_kv_heads, self.dh).transpose(1, 2)
+            v = v.view(B, S, self.n_kv_heads, self.dh).transpose(1, 2)
+            q = apply_rope(self.q_norm(q), cos.to(q.dtype), sin.to(q.dtype)).to(v.dtype)
+            k = apply_rope(self.k_norm(k), cos.to(k.dtype), sin.to(k.dtype)).to(v.dtype)
+            if self.is_first:
+                v_out0 = v
+            else:
+                v_out0 = v0
+                lam = torch.sigmoid(self.v_res_logit).to(v.dtype)
+                v = (1.0 - lam) * v + lam * v0
+
+        use_gqa = (self.n_kv_heads != self.n_heads)
+        if flex_fn is not None and block_mask is not None and q.is_cuda:
+            y = flex_fn(q, k, v, block_mask=block_mask, enable_gqa=use_gqa)
+        elif attn_mask is None:
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=use_gqa)
+        else:
+            y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=False, enable_gqa=use_gqa)
         y = y.transpose(1, 2).contiguous().view(B, S, D)
         x = x + self.wo(y)
 
@@ -169,7 +196,7 @@ class ModernRoPEBlock(nn.Module):
         else:
             u, g = self.w13(h2).chunk(2, dim=-1)
             x = x + self.w2(F.silu(u) * g)
-        return x, v_out0
+        return x, v_out0, (k, v)
 
 
 class BlockAttnRes(nn.Module):
@@ -392,6 +419,12 @@ class WardClusterLM(nn.Module):
         wm_grad_passes: int = 2,
         wm_cyclic_groups: int = 8,
         wm_ckpt: str = "first",
+        n_kv_heads: int = 0,
+        kv_share_mode: str = "none",
+        swa_window: int = 0,
+        swa_global_every: int = 4,
+        use_grouped_mm: bool = False,
+        use_flex_attn: bool = False,
         max_seq: int = 1024,
     ):
         super().__init__()
@@ -423,6 +456,16 @@ class WardClusterLM(nn.Module):
         self.engram_ortho = engram_ortho and (ortho_types is not None)
         self.super_mtp = int(super_mtp)
         self.super_mtp_weight = float(super_mtp_weight)
+        self.n_kv_heads = int(n_kv_heads) if (n_kv_heads and n_kv_heads > 0) else int(n_heads)
+        self.kv_share_mode = str(kv_share_mode)
+        self.swa_window = int(swa_window)
+        self.swa_global_every = max(1, int(swa_global_every))
+        self.use_grouped_mm = bool(use_grouped_mm)
+        self.use_flex_attn = bool(use_flex_attn)
+        self._flex_fn = None
+        if self.use_flex_attn:
+            from torch.nn.attention.flex_attention import flex_attention
+            self._flex_fn = torch.compile(flex_attention)
 
         if self.ward_moe_prior:
             if moe_soft_proto is not None:
@@ -535,11 +578,32 @@ class WardClusterLM(nn.Module):
                 self.in_norm = RMSNorm(d_model)
         elif self.modern_backbone:
             self.wm_backbone = None
+            half_L = max(1, n_layers // 2)
+            def _is_shared_kv(li: int) -> bool:
+                if self.kv_share_mode == "pairs":
+                    return (li % 2 == 1)
+                if self.kv_share_mode == "half":
+                    return (li >= half_L)
+                return False
+            self.kv_share_src = []
+            for li in range(n_layers):
+                if self.kv_share_mode == "pairs" and (li % 2 == 1):
+                    self.kv_share_src.append(li - 1)
+                elif self.kv_share_mode == "half" and (li >= half_L):
+                    self.kv_share_src.append(li % half_L)
+                else:
+                    self.kv_share_src.append(-1)
+            self.is_global_layer = [
+                (self.swa_window <= 0) or (((li + 1) % self.swa_global_every) == 0)
+                for li in range(n_layers)
+            ]
             self.blocks = nn.ModuleList([
                 ModernRoPEBlock(
                     d_model, n_heads, ffn_mult=2.75, use_canon=True, is_first=(li == 0),
                     use_moe=self.use_moe, moe_experts=moe_experts, moe_topk=moe_topk,
                     use_ward_prior=self.ward_moe_prior,
+                    n_kv_heads=self.n_kv_heads, share_kv=_is_shared_kv(li),
+                    use_grouped_mm=self.use_grouped_mm,
                 )
                 for li in range(n_layers)
             ])
@@ -774,17 +838,44 @@ class WardClusterLM(nn.Module):
             ward_ema, prev_b = None, None
 
         idx = torch.arange(S, device=dev)
-        causal = (idx[:, None] - idx[None, :]) >= 0
+        dist = idx[:, None] - idx[None, :]
+        causal = dist >= 0
+        need_swa = (self.modern_backbone and self.swa_window > 0)
         if doc_ids is None:
             attn_mask = None
+            attn_mask_swa = ((dist >= 0) & (dist < self.swa_window)).unsqueeze(0).unsqueeze(1) if need_swa else None
             cos = self.rope_cos[:S].unsqueeze(0).unsqueeze(0).to(dt)
             sin = self.rope_sin[:S].unsqueeze(0).unsqueeze(0).to(dt)
         else:
             same_doc = (doc_ids[:, :, None] == doc_ids[:, None, :])
             attn_mask = (causal.unsqueeze(0) & same_doc).unsqueeze(1)
+            attn_mask_swa = (((dist >= 0) & (dist < self.swa_window)).unsqueeze(0) & same_doc).unsqueeze(1) if need_swa else None
             p_cl = pos_ids.clamp(0, self.rope_cos.shape[0] - 1)
             cos = self.rope_cos[p_cl].unsqueeze(1).to(dt)
             sin = self.rope_sin[p_cl].unsqueeze(1).to(dt)
+
+        block_mask_global = None
+        block_mask_swa = None
+        if self.modern_backbone and self._flex_fn is not None and x_core.is_cuda:
+            from torch.nn.attention.flex_attention import create_block_mask
+            if doc_ids is None:
+                def _mask_g(b, h, q_idx, kv_idx):
+                    return q_idx >= kv_idx
+                block_mask_global = create_block_mask(_mask_g, B=None, H=None, Q_LEN=S, KV_LEN=S, device=dev)
+                if need_swa:
+                    W = self.swa_window
+                    def _mask_s(b, h, q_idx, kv_idx):
+                        return (q_idx >= kv_idx) & ((q_idx - kv_idx) < W)
+                    block_mask_swa = create_block_mask(_mask_s, B=None, H=None, Q_LEN=S, KV_LEN=S, device=dev)
+            else:
+                def _mask_g(b, h, q_idx, kv_idx):
+                    return (q_idx >= kv_idx) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+                block_mask_global = create_block_mask(_mask_g, B=B, H=None, Q_LEN=S, KV_LEN=S, device=dev)
+                if need_swa:
+                    W = self.swa_window
+                    def _mask_s(b, h, q_idx, kv_idx):
+                        return (q_idx >= kv_idx) & ((q_idx - kv_idx) < W) & (doc_ids[b, q_idx] == doc_ids[b, kv_idx])
+                    block_mask_swa = create_block_mask(_mask_s, B=B, H=None, Q_LEN=S, KV_LEN=S, device=dev)
 
         x = x_core
         v0 = None
@@ -798,12 +889,22 @@ class WardClusterLM(nn.Module):
         elif self.modern_backbone:
             doc_masks = _precompute_doc_masks(doc_ids, S, dt)
             block_states = [x_core]
+            kv_bank = [None] * len(self.blocks)
             for li, blk in enumerate(self.blocks):
                 if li > 0 and (li % self.blk_size == 0):
                     block_states.append(x)
                     x = self.attn_res.mix(li // self.blk_size - 1, block_states)
-                x, v0 = blk(x, cos, sin, attn_mask=attn_mask, doc_ids=doc_ids, doc_masks=doc_masks,
-                            v0=v0, ward_ema=ward_ema, prev_b=prev_b)
+                src_i = self.kv_share_src[li]
+                s_kv = kv_bank[src_i] if src_i >= 0 else None
+                is_g = self.is_global_layer[li]
+                a_mask = attn_mask if is_g else attn_mask_swa
+                b_mask = block_mask_global if is_g else block_mask_swa
+                x, v0, kv_cur = blk(
+                    x, cos, sin, attn_mask=a_mask, doc_ids=doc_ids, doc_masks=doc_masks,
+                    v0=v0, ward_ema=ward_ema, prev_b=prev_b,
+                    shared_kv=s_kv, block_mask=b_mask, flex_fn=self._flex_fn,
+                )
+                kv_bank[li] = kv_cur
                 if self.engram_gates is not None and str(li) in self.engram_gates:
                     x = self.engram_gates[str(li)](x, e_ngram, doc_ids=doc_ids, doc_masks=doc_masks)
             block_states.append(x)
@@ -850,6 +951,19 @@ class WardClusterLM(nn.Module):
         score = (w1 * m_tok1.float() + w2 * m_tok2.float() + wc2 * m_con2.float()) * rec
         return score, causal_strict, rec
 
+    @staticmethod
+    def _apply_sparse_indoc_copy(lg: torch.Tensor, past_c: torch.Tensor, score: torch.Tensor, alpha_c: torch.Tensor) -> torch.Tensor:
+        """Exact sparse replacement for buf.scatter_add_(1, past_c, score) (~98% of score entries are exact 0!)."""
+        nz = score > 0
+        if not nz.any():
+            return lg
+        r_nz, c_nz = nz.nonzero(as_tuple=True)
+        C = lg.shape[1]
+        flat_idx = r_nz * C + past_c[r_nz, c_nz]
+        buf = torch.zeros_like(lg)
+        buf.view(-1).index_add_(0, flat_idx, score[r_nz, c_nz])
+        return lg + alpha_c * torch.log1p(buf)
+
     def compute_concept_logits(self, h_core: torch.Tensor, toks: torch.Tensor = None, doc_ids=None) -> torch.Tensor:
         logits_c = F.linear(h_core, self.concept_head_weight()).float()
         if self.in_doc_copy and toks is not None:
@@ -857,10 +971,10 @@ class WardClusterLM(nn.Module):
             score, _, _ = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)  # [B, S, S]
             tgt_c = self.leaf_to_concept[toks]                                     # [B, S]
             alpha_c = torch.sigmoid(self.copy_c_gate(h_core).float()) * F.softplus(self.copy_c_scale)  # [B, S, 1]
-            past_c = tgt_c.unsqueeze(1).expand(B, S, S)
-            buf = torch.zeros_like(logits_c)
-            buf.scatter_add_(2, past_c, score)
-            logits_c = logits_c + alpha_c * torch.log1p(buf)
+            past_c = tgt_c.unsqueeze(1).expand(B, S, S).reshape(B * S, S)
+            logits_c = self._apply_sparse_indoc_copy(
+                logits_c.reshape(B * S, self.C), past_c, score.reshape(B * S, S), alpha_c.reshape(B * S, 1)
+            ).view(B, S, self.C)
         if self.softcap > 0.0:
             logits_c = self.softcap * torch.tanh(logits_c / self.softcap)
         return logits_c
@@ -873,6 +987,7 @@ class WardClusterLM(nn.Module):
         toks: torch.Tensor,
         doc_ids=None,
         W_leaf_all: torch.Tensor = None,
+        copy_cache=None,
     ):
         """Exact Flat K_c-way Softmax over Ward Cluster c for all non-singleton tokens (0 bits on singletons!)."""
         tgt_c = self.leaf_to_concept[toks]  # [B, S]
@@ -941,7 +1056,10 @@ class WardClusterLM(nn.Module):
 
         # Strictly-Causal In-Document Dynamic N-Gram Leaf Copy Boost (j < t, same doc, same concept!)
         if self.in_doc_copy:
-            score_c, causal_strict, rec = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)
+            if copy_cache is not None:
+                score_c, causal_strict, rec = copy_cache
+            else:
+                score_c, causal_strict, rec = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)
             same_c_past = causal_strict & (tgt_c[:, :, None] == tgt_c[:, None, :])
             w_lrep = F.softplus(self.copy_w_lrep)
             leaf_score = (score_c + w_lrep * rec) * same_c_past.float()  # [B, S, S]
@@ -1046,22 +1164,21 @@ class WardClusterLM(nn.Module):
         c_flat = tgt_c.reshape(-1)
         w_c = self.concept_head_weight()
         if self.in_doc_copy:
-            copy_score, _, _ = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)  # [B, S, S]
+            copy_cache = self.compute_indoc_copy_weights(toks, doc_ids=doc_ids)  # (score, causal_strict, rec)
+            copy_score = copy_cache[0]
             alpha_c_flat = (torch.sigmoid(self.copy_c_gate(h_core).float()) * F.softplus(self.copy_c_scale)).reshape(-1, 1)
             past_c_flat = tgt_c.unsqueeze(1).expand(B, S, S).reshape(-1, S)
             score_flat = copy_score.reshape(-1, S)
         else:
-            alpha_c_flat = None; past_c_flat = None; score_flat = None
+            copy_cache = None; alpha_c_flat = None; past_c_flat = None; score_flat = None
         loss_c = torch.zeros((), device=toks.device, dtype=torch.float32)
-        chunk_sz = max(128, min(1024, (32768 * 1024) // max(self.C, 1)))
+        chunk_sz = max(128, min(4096, (32768 * 1024) // max(self.C, 1)))
         use_ckpt_ce = (self.C >= 65536) and torch.is_grad_enabled()
 
         def _ce_chunk(h_sub, w_sub, c_sub, a_sub, p_sub, s_sub):
             lg = F.linear(h_sub, w_sub).float()
             if a_sub is not None:
-                buf = torch.zeros_like(lg)
-                buf.scatter_add_(1, p_sub, s_sub)
-                lg = lg + a_sub * torch.log1p(buf)
+                lg = self._apply_sparse_indoc_copy(lg, p_sub, s_sub, a_sub)
             if self.softcap > 0.0:
                 lg = self.softcap * torch.tanh(lg / self.softcap)
             return F.cross_entropy(lg, c_sub, reduction="sum")
@@ -1079,7 +1196,7 @@ class WardClusterLM(nn.Module):
                 )
             else:
                 loss_c = loss_c + _ce_chunk(h_sub, w_c, c_sub, a_sub, p_sub, s_sub)
-        loss_d, _ = self.compute_cluster_leaf_loss(h_core, prev_det, e_ngram, toks, doc_ids=doc_ids)
+        loss_d, _ = self.compute_cluster_leaf_loss(h_core, prev_det, e_ngram, toks, doc_ids=doc_ids, copy_cache=copy_cache)
         loss_m, _ = self.compute_ortho_loss(h_core, prev_det, toks, modes)
         loss_main = (loss_c + loss_d + loss_m) / float(B * S)
         if self.super_mtp > 0 and self.super_mtp_weight > 0.0:
@@ -1346,6 +1463,13 @@ def main():
     ap.add_argument("--wm-grad-passes", type=int, default=2, help="Number of differentiated cyclic passes")
     ap.add_argument("--wm-cyclic-groups", type=int, default=8, help="Interleaved cyclic token groups G")
     ap.add_argument("--wm-ckpt", type=str, default="first", choices=["all", "first", "none"], help="WhiteMatter activation checkpointing mode")
+    ap.add_argument("--n-kv-heads", type=int, default=0, help="GQA KV heads per layer (0 = full MHA matching n-heads)")
+    ap.add_argument("--kv-share-mode", type=str, default="none", choices=["none", "pairs", "half"], help="1-pass cross-layer KV sharing (none, pairs=CLA-2, half=YOCO)")
+    ap.add_argument("--swa-window", type=int, default=0, help="Sliding-window attention size for local layers (0 = all global)")
+    ap.add_argument("--swa-global-every", type=int, default=4, help="Every Nth layer is full global attention when --swa-window > 0")
+    ap.add_argument("--grouped-mm", action="store_true", help="Use zero-sync torch._grouped_mm for MoE expert dispatch on CUDA bf16")
+    ap.add_argument("--flex-attn", action="store_true", help="Use PyTorch FlexAttention BlockMask for packed doc-isolated attention on CUDA")
+    ap.add_argument("--compile", action="store_true", help="torch.compile ModernRoPE blocks on CUDA after CPU fp32 zero-leak gate")
     ap.add_argument("--use-muon", action="store_true")
     ap.add_argument("--muon-lr", type=float, default=2.0e-3)
     ap.add_argument("--lr", type=float, default=2.0e-3)
@@ -1413,6 +1537,12 @@ def main():
         wm_grad_passes=args.wm_grad_passes,
         wm_cyclic_groups=args.wm_cyclic_groups,
         wm_ckpt=args.wm_ckpt,
+        n_kv_heads=args.n_kv_heads,
+        kv_share_mode=args.kv_share_mode,
+        swa_window=args.swa_window,
+        swa_global_every=args.swa_global_every,
+        use_grouped_mm=args.grouped_mm,
+        use_flex_attn=args.flex_attn,
     ).to(device)
 
     n_tot = sum(p.numel() for p in model.parameters())
@@ -1421,13 +1551,20 @@ def main():
     n_moe_exp = sum(p.numel() for n, p in model.named_parameters() if "exp_w13" in n or "exp_w2" in n)
     n_core = n_tot - n_eng - n_leaf_emb - n_moe_exp
     n_act = n_core + n_leaf_emb + int(n_moe_exp * (args.moe_topk / max(1, args.moe_experts))) if args.use_moe else (n_core + n_leaf_emb)
+    kv_layers = sum(1 for s in getattr(model, "kv_share_src", [-1] * args.n_layers) if s < 0)
     print(f"[INIT] tag={args.tag} | V={model.V:,} C={model.C:,} maxK={model.max_K} | "
           f"total={n_tot/1e6:.2f}M (active={n_act/1e6:.2f}M | moe_exp={n_moe_exp/1e6:.2f}M | engram={n_eng/1e6:.2f}M) | "
-          f"modern={model.modern_backbone} moe={args.use_moe}(E={args.moe_experts},K={args.moe_topk},ward_prior={model.ward_moe_prior}) "
-          f"engram={args.engram_v2} muon={args.use_muon}", flush=True)
+          f"modern={model.modern_backbone} kv={model.n_kv_heads}h/{kv_layers}L(share={args.kv_share_mode},swa={args.swa_window}) "
+          f"moe={args.use_moe}(E={args.moe_experts},K={args.moe_topk},gmm={args.grouped_mm}) "
+          f"engram={model.use_engram_v2} muon={args.use_muon} compile={args.compile} flex={args.flex_attn}", flush=True)
     if args.use_moe:
         print(f"[WARD-MOE] Mass-balanced top-{args.moe_experts} Ward branch shares (%): {model.ward_branch_shares}", flush=True)
     verify_zero_leak_cpu(model, args.data_dir, device=device)
+
+    if args.compile and device.type == "cuda" and model.modern_backbone:
+        print("[COMPILE] Compiling ModernRoPEBlock modules in-place (dynamic=True)...", flush=True)
+        for li in range(len(model.blocks)):
+            model.blocks[li].compile(dynamic=True)
 
     toks_mm = np.fromfile(args.data_dir / "train3gb_toks.u32", dtype=np.uint32)
     modes_mm = np.fromfile(args.data_dir / "train3gb_mode.u8", dtype=np.uint8) if args.ortho_factor else None

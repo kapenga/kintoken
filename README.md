@@ -78,11 +78,11 @@ Evaluated on an exact **`10,003,047`-byte** 5-language held-out split (`fw_edu` 
 
 Both runs below use the **exact same unmodified MoE + Muon Transformer backbone** (`d=640, L=12, H=10`, Iso-FLOP Shared+Routed SwiGLU MoE, `seed=42`) matched to exact raw UTF-8 bytes seen (`375.0 MB`):
 
-| Tokenizer (Identical Backbone, `375 MB` Exact) | Vocab (`B/tok`) | Steps (FLOPs) | Wall-Clock (RTX 5000 Ada) | `150 MB` BPB | `300 MB` BPB | **`375 MB` BPB** |
-|---|---:|---:|---:|---:|---:|---:|
-| **`32K BPE` Control** | `32,768` (`4.00`) | `3,812` (`+24.1%`) | `91.3 min` (`+14.7%`) | `1.46741` | `1.32950` | `1.30897` |
-| **`KinToken` v1.0** | **`131,072` (`4.97`)** | **`3,071` (`-19.4%`)** | **`79.6 min` (`-12.8%`)** | **`1.43654`** | **`1.31341`** | **`1.29616`** |
-| **Delta (`KinToken` vs `32K BPE`)** | **`4×` stems** | **`-19.4%` FLOPs** | **`-12.8%` faster** | **`-0.03087`** | **`-0.01609`** | **`-0.01281`** |
+| Tokenizer (Identical Backbone, `375 MB` Exact) | Active / `C` | Vocab (`B/tok`) | Steps | Wall-Clock (RTX 5000 Ada) | `150 MB` BPB | `300 MB` BPB | **`375 MB` BPB** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`32K BPE` (`v2.2` backbone)** | `109.9M / 32K` | `32,768` (`4.00`) | `3,812` | `106.8 min` (`14.65G`) | `1.45028` | `1.32259` | `1.30314` |
+| **`KinToken v3.2 (128K→8K)`** *(native, 0 Bre-Pair seed)* | **`87.7M / 8K`** | **`131,072` (`4.94`)** | **`3,087`** | **`83.8 min` (`12.30G`)** | **`1.41726`** | **`1.31528`** | **`1.30010`** |
+| **`KinToken v2.2 (128K→32K)`** *(Bre-Pair seeded)* | `119.3M / 32K` | `131,072` (`4.97`) | `3,071` | `92.2 min` (`15.09G`) | `1.40988` | `1.29839` | **`1.28186`** |
 
 - Exact `375 MB` lossless decomposition: **`1.29616 bpb` = `1.23301` (Concept) + `0.05261` (Kin Leaf) + `0.01053` (Surface Ortho)**.
 - Per-language at `375 MB`: `fw_edu 1.2491` (`-0.0236` vs BPE), `ita 1.3350` (`-0.0239`), `tur 1.3142` (`-0.0031`), `fas 0.8763` (`-0.0144`), `cmn 1.7398` (`+0.0086`).

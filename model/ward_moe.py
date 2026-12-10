@@ -137,6 +137,7 @@ class WardMoEFFN(nn.Module):
         h_exp: int = 512,
         use_ward_prior: bool = True,
         bias_lr: float = 0.002,
+        use_grouped_mm: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -146,6 +147,7 @@ class WardMoEFFN(nn.Module):
         self.h_exp = h_exp
         self.use_ward_prior = use_ward_prior
         self.bias_lr = bias_lr
+        self.use_grouped_mm = bool(use_grouped_mm)
 
         # 1. Always-active Shared Expert (universal syntax/grammar)
         self.sh_w13 = nn.Linear(d_model, 2 * h_shared, bias=False)
@@ -200,11 +202,14 @@ class WardMoEFFN(nn.Module):
         top_raw = r_logits.gather(-1, top_idx)                 # [B, S, K] unbiased!
         top_w = F.softmax(top_raw, dim=-1).to(dt)              # [B, S, K]
 
+        flat_idx = top_idx.reshape(-1)               # [N*K]
+        counts = torch.bincount(flat_idx, minlength=self.n_experts)
+
         # Update DeepSeek-V3 load-balancing bias (skip during checkpointed recomputation when _freeze_bias=True!)
         if self.training and not getattr(self, "_freeze_bias", False):
             with torch.no_grad():
-                counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
-                load = counts / counts.sum().clamp(min=1.0)
+                c_f = counts.float()
+                load = c_f / c_f.sum().clamp(min=1.0)
                 self.last_load.copy_(load)
                 target = 1.0 / float(self.n_experts)
                 self.expert_bias.add_(self.bias_lr * torch.sign(target - load))
@@ -212,28 +217,33 @@ class WardMoEFFN(nn.Module):
                 self.expert_bias.clamp_(-3.0, 3.0)
 
         # Fast sort-based per-expert GEMM dispatch:
-        # 1 contiguous gather + 1 bincount sync per layer (vs E blocking .nonzero() GPU syncs!)
         h_flat = h.reshape(-1, D)                    # [N, D]
-        flat_idx = top_idx.reshape(-1)               # [N*K]
         flat_w = top_w.reshape(-1)                   # [N*K]
         perm = torch.argsort(flat_idx)               # [N*K]
-        counts = torch.bincount(flat_idx, minlength=self.n_experts)
         tok_order = torch.div(perm, self.top_k, rounding_mode="floor")
         x_sorted = h_flat[tok_order]                 # [N*K, D]
         w_sorted = flat_w[perm].unsqueeze(-1)        # [N*K, 1]
-        y_sorted = torch.empty_like(x_sorted)
 
         w13 = self.exp_w13.to(dt)
         w2 = self.exp_w2.to(dt)
-        off = 0
-        for ei, c_i in enumerate(counts.tolist()):
-            if c_i == 0:
-                continue
-            x_e = x_sorted[off:off + c_i]
-            u_e, g_e = F.linear(x_e, w13[ei]).chunk(2, dim=-1)
-            y_e = F.linear(F.silu(u_e) * g_e, w2[ei])
-            y_sorted[off:off + c_i] = y_e * w_sorted[off:off + c_i]
-            off += c_i
+        if self.use_grouped_mm and x_sorted.is_cuda and dt == torch.bfloat16 and hasattr(torch, "_grouped_mm"):
+            # Zero GPU-CPU sync, torch.compile-friendly single grouped GEMM across all E experts!
+            offs = counts.cumsum(0, dtype=torch.int32)
+            ug = torch._grouped_mm(x_sorted, w13.transpose(-2, -1), offs=offs)
+            u_e, g_e = ug.chunk(2, dim=-1)
+            y_e = torch._grouped_mm(F.silu(u_e) * g_e, w2.transpose(-2, -1), offs=offs)
+            y_sorted = y_e * w_sorted
+        else:
+            y_sorted = torch.empty_like(x_sorted)
+            off = 0
+            for ei, c_i in enumerate(counts.tolist()):
+                if c_i == 0:
+                    continue
+                x_e = x_sorted[off:off + c_i]
+                u_e, g_e = F.linear(x_e, w13[ei]).chunk(2, dim=-1)
+                y_e = F.linear(F.silu(u_e) * g_e, w2[ei])
+                y_sorted[off:off + c_i] = y_e * w_sorted[off:off + c_i]
+                off += c_i
 
         out_moe = torch.zeros_like(h_flat)
         out_moe.index_add_(0, tok_order, y_sorted.to(out_moe.dtype))

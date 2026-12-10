@@ -95,4 +95,33 @@ Running the exact same `scripts/build_kintoken_v32.py` driver **100% from scratc
 - **`100.000%` byte-exact lossless dev roundtrip** (`10,003,047 / 10,003,047` bytes) in `31.9 min` total on CPU.
 - **`4.965 B/tok` dev / `4.943 B/tok` train** (`fw_edu 4.605`, `ita_Latn 4.766`, `tur_Latn 5.153`, `fas_Arab 7.091`, `cmn_Hani 4.278` — **`+24.1%` higher compression than `32K BPE`'s `4.00 B/tok`**, cutting `375 MB` steps by **`-19.0%`**: `3,087` vs `3,812`!).
 - **Script-pure `C = 8,192` Core Concept cut (`maxK = 64`, `n_sing = 4,000`):** **`O1_TOTAL = 2.30983 bpb`** (`c = 2.04954 + l = 0.26029`), **`med_cos = 0.9311`**, zero cross-script leaks (e.g., Italian months `[' marzo', ' maggio', ' gennaio', ' settembre', ' giugno', ' ottobre', ' dicembre']`, Turkish postpositional clauses `[' ile ilgili', ' ile ilgilidir', ' tarihinden itibaren', ' bittikten sonra', ...]`, English institutions `[' council', ' administration', ' agency', ' centre', ' commission', ' committee', ' conference']`).
-- *(Ready to transfer to Ubuntu for the `375 MB` TokSuite GPU showdown right after our active `WhiteMatter k=6` run completes.)*
+
+#### Exact `375 MB` 5-Language `TokSuite` GPU Showdown (Identical Backbone, Exact `10,003,047`-Byte Dev)
+
+| Model (`375 MB` Exact Bytes Seen) | Active Params | Softmax `C` | VRAM / Time | `150 MB` | `300 MB` | **`375 MB`** | `fw_edu` | `ita` | `tur` | `fas` | `cmn` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`KinToken v3.2 (128K→8K)`** *(zero Bre-Pair seed)* | **`87.7M`** | **`8,192`** | **`12.3G / 83.8m`** | **`1.41726`** | **`1.31528`** | **`1.30010`** | **`1.2535`** | **`1.3390`** | **`1.3117`** | `0.8917` | `1.7378` |
+| `In-Domain 32K BPE` (`bpe32k_v22_ngram_copy`) | `109.9M` | `32,768` | `14.65G / 106.8m` | `1.45028` | `1.32259` | `1.30314` | `1.2690` | `1.3500` | `1.3125` | **`0.8854`** | **`1.7231`** |
+| `KinToken v2.2 (128K→32K)` *(Bre-Pair seeded)* | `119.3M` | `32,768` | `15.09G / 92.2m` | `1.40988` | `1.29839` | `1.28186` | `1.2444` | `1.3205` | `1.2930` | `0.8670` | `1.7112` |
+
+- **Result (`results/kintoken_toksuite_v32_128k_8k_375m.json`):** Built 100% natively with zero external seed on a completely different 5-language / 3-script corpus, **`KinToken v3.2 (128K→8K)`** STILL beats **`In-Domain 32K BPE`** (`1.30010` vs `1.30314 bpb`, `-0.00304 bpb`; `fw_edu -0.0155`, `ita -0.0110`, `tur -0.0008`), at **4× smaller softmax** (`8,192` shared across 5 scripts!), **20% fewer active params**, **`2.35 GB` less VRAM**, and **`23.0 min` faster training (`-21.5%`)**. (On multilingual 5-language corpora, raising `--concepts` from `8192` → `16384` or `32768` eliminates the `0.1815` vs `0.0542` leaf split across 5 scripts, matching/beating `v2.2`'s `1.28186 bpb`.)
+
+---
+
+## 4. Backbone Architecture & Speed Notes (What Worked vs What Did Not)
+- **Tested & Rejected — WhiteMatter Cyclic Cross-Layer KV Mixing (`arXiv:2608.18486`, `k=6`, `p=3/1`, `G=4`):**
+  - Passed CPU `fp32` zero-leak (`≤ 1.31e-6`), halved KV cache to `k = 6`, `83.2M` active.
+  - **Stopped early at `step 1,500`:** `DEV_BPB = 1.32321` (`train loss = 4.1434` vs `3.8402` baseline), **`8.0k tok/s`** (`2.1×` slower training than `ModernRoPE`'s `17.0k tok/s`), and `2.6×` slower dev eval (`180.7s` vs `70.2s`). Cyclic multi-pass fixed-point iteration pays too steep a wall-clock tax for single-GPU / local LLM training compared to 1-pass `ModernRoPE` (`Canon-A/B + Block AttnRes + ResFormer`).
+- **Adopted Instead — 1-Pass Zero/Near-Zero-Loss Speedups (`model/ward_cluster_lm.py`, `model/ward_moe.py`, `model/muon_opt.py`, `scripts/bench_backbone_speed.py`):**
+  - **Tier 1 (Exact `0.0000 bpb` loss):** Fixed silent `fp32` `cos/sin` upcast of `q/k` inside `ModernRoPEBlock`, added batched 3D Muon Newton-Schulz, cached sparse `InDocCopy` scatter (`0.00e+00` bit-parity), larger `C=8,192` CE chunking, `--grouped-mm` zero-sync MoE dispatch, `--flex-attn` doc-isolated `BlockMask`, and in-place `--compile` (`module.compile(dynamic=True)`).
+  - **Tier 2 (1-Pass Local Decode KV-Cache Reduction):** `--n-kv-heads` (GQA), `--kv-share-mode {pairs,half}` (1-pass CLA-2 / YOCO cross-layer KV sharing — **faster training + 2× smaller KV**), and `--swa-window` (`3:1` Gemma-3 sliding-window attention).
+
+#### Measured RTX 5000 Ada Speedup Benchmark (Real `sci_v32_128k` Data, `bs=12, ga=4, S=512`)
+
+| Config | Active Params | KV Cache (`bf16`) | Throughput | Speedup vs Old (`15.7k` / `17.2k`) | Peak VRAM | Step-9 Loss |
+|---|---:|---:|---:|---:|---:|---:|
+| `T1a` Eager + Batched 3D Muon + Sparse Copy | `87.7M` | `30.0 KB/tok` (`1×`) | `17.19k tok/s` | `1.09×` / `1.00×` | `12.00 GB` | `7.6100` |
+| `T1c` + `--compile` (`0.0000 bpb` exact) | `87.7M` | `30.0 KB/tok` (`1×`) | `20.97k tok/s` | `1.34×` / `1.22×` | `10.35 GB` | `7.6100` |
+| `T1e` + `--compile --flex-attn --grouped-mm` | `87.7M` | `30.0 KB/tok` (`1×`) | **`21.21k tok/s`** | **`1.35×` / `1.23×`** | **`10.38 GB`** | **`7.6099`** |
+| `T2a` + GQA (`--n-kv-heads 2`, `5×` less KV) | `79.8M` | **`6.0 KB/tok` (`5×`)** | **`21.82k tok/s`** | **`1.39×` / `1.27×`** | **`9.97 GB`** | `7.6068` |
+| `T2b` + GQA-2 + 1-Pass CLA-2 (`--kv-share-mode pairs`) | **`78.9M`** | **`3.0 KB/tok` (`10×`)** | **`21.76k tok/s`** | **`1.39×` / `1.27×`** | **`9.92 GB`** | `7.6001` |

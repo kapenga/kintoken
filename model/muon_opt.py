@@ -11,21 +11,37 @@ import torch
 
 @torch.no_grad()
 def zeropower_via_newtonschulz5(G: torch.Tensor, steps: int = 5) -> torch.Tensor:
-    """5-step quintic Newton-Schulz iteration computing the nearest semi-orthogonal matrix to G."""
-    assert G.ndim == 2
+    """5-step quintic Newton-Schulz iteration computing the nearest semi-orthogonal matrix to G (2D or batched 3D)."""
+    assert G.ndim in (2, 3)
     a, b, c = (3.4445, -4.7750, 2.0315)
     X = G.bfloat16()
+    if X.ndim == 2:
+        transposed = False
+        if X.shape[0] > X.shape[1]:
+            X = X.T
+            transposed = True
+        X = X / (X.norm() + 1e-7)
+        for _ in range(steps):
+            A = X @ X.T
+            B = b * A + c * (A @ A)
+            X = a * X + B @ X
+        if transposed:
+            X = X.T
+        return X
+
+    # Batched 3D [E, M, N]: collapses E sequential expert loops into 1 batched Tensor-Core bmm sequence!
     transposed = False
-    if X.shape[0] > X.shape[1]:
-        X = X.T
+    if X.shape[1] > X.shape[2]:
+        X = X.transpose(1, 2).contiguous()
         transposed = True
-    X = X / (X.norm() + 1e-7)
+    norms = X.flatten(1).norm(dim=1).view(-1, 1, 1) + 1e-7
+    X = X / norms
     for _ in range(steps):
-        A = X @ X.T
-        B = b * A + c * (A @ A)
-        X = a * X + B @ X
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
     if transposed:
-        X = X.T
+        X = X.transpose(1, 2).contiguous()
     return X
 
 
@@ -100,12 +116,11 @@ class MuonWithAuxAdamW:
                     p.mul_(1.0 - lr * wd)
                 p.add_(orth.to(p.dtype), alpha=-lr * rms_scale)
             elif p.ndim == 3:
-                # Stacked MoE expert weights [E, Out, In]: orthogonalize each expert matrix independently!
+                # Stacked MoE expert weights [E, Out, In]: batched 3D Tensor-Core Newton-Schulz!
                 rms_scale = 0.2 * math.sqrt(float(max(p.shape[1], p.shape[2])))
                 if wd > 0.0:
                     p.mul_(1.0 - lr * wd)
-                for ei in range(p.shape[0]):
-                    orth = zeropower_via_newtonschulz5(u[ei], steps=self.muon_ns_steps)
-                    p[ei].add_(orth.to(p.dtype), alpha=-lr * rms_scale)
+                orth = zeropower_via_newtonschulz5(u, steps=self.muon_ns_steps)
+                p.add_(orth.to(p.dtype), alpha=-lr * rms_scale)
 
         self.adam_opt.step()
