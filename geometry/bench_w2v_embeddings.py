@@ -635,7 +635,7 @@ def main():
     results = []
     for a in algos:
         if a == "ppmi_svd":
-            if not (args.dir / "emb_ppmi_svd.f32").exists():
+            if not (args.skip_existing and (args.dir / "emb_ppmi_svd.f32").exists()):
                 train_ppmi_svd(args.dir)
             r = build_and_eval_cut(args.dir, "emb_ppmi_svd.f32", "cut_64k_ppmi_svd.pt", args.C, args.max_k, args.n_sing)
         elif a == "glove":

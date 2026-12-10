@@ -91,8 +91,8 @@ At completion, `build_kintoken_v32.py` prints the exact byte-matched `model/ward
 | **OVERALL** | `87.03%` | **`88.03%` (5/5)** | `62.98%` | **`67.82%` (5/5)** | `3.691` | **`3.749` (`3.797` tr)** |
 
 ### C. Cross-Corpus Generality Proof (5-Language `TokSuite`: `fw_edu, ita_Latn, tur_Latn, fas_Arab, cmn_Hani`)
-Running the exact same `scripts/build_kintoken_v32.py` driver from scratch (zero external Bre-Pair seed) on `TokSuite` produces:
-- **`100.000%` byte-exact lossless dev roundtrip** (`10,003,047 / 10,003,047` bytes) in `23.5 min` total on CPU.
-- **`4.627 B/tok` dev / `4.622 B/tok` train** (`+15.7%` higher compression than `32K BPE`'s `4.00 B/tok`, `99.94%` active vocab in 3 GB).
-- **Script-pure `C = 8,192` Core Concept cut (`maxK = 64`):** `O1_TOTAL = 2.33627 bpb`, `med_cos = 0.9276`, zero cross-script contamination (e.g., Italian months `[' marzo', ' maggio', ' gennaio', ' settembre', ' giugno', ' dicembre', ' luglio']`, Turkish discourse phrases `[' bununla birlikte', ' bunun nedeni', ' kural olarak', ...]`, English concepts `[' public health', ' human rights', ' sustainable development', ...]`).
-- *(Live `375 MB` Ubuntu GPU TokSuite benchmark vs `32K BPE` `1.30897 bpb` and `KinToken v1.0` `1.29616 bpb` is being added next.)*
+Running the exact same `scripts/build_kintoken_v32.py` driver **100% from scratch with zero external Bre-Pair seed** (using native morphological subword harvesting + script-pure `N_CLS = 10` Spherical K-Means) on `TokSuite` produces:
+- **`100.000%` byte-exact lossless dev roundtrip** (`10,003,047 / 10,003,047` bytes) in `31.9 min` total on CPU.
+- **`4.965 B/tok` dev / `4.943 B/tok` train** (`fw_edu 4.605`, `ita_Latn 4.766`, `tur_Latn 5.153`, `fas_Arab 7.091`, `cmn_Hani 4.278` — **`+24.1%` higher compression than `32K BPE`'s `4.00 B/tok`**, cutting `375 MB` steps by **`-19.0%`**: `3,087` vs `3,812`!).
+- **Script-pure `C = 8,192` Core Concept cut (`maxK = 64`, `n_sing = 4,000`):** **`O1_TOTAL = 2.30983 bpb`** (`c = 2.04954 + l = 0.26029`), **`med_cos = 0.9311`**, zero cross-script leaks (e.g., Italian months `[' marzo', ' maggio', ' gennaio', ' settembre', ' giugno', ' ottobre', ' dicembre']`, Turkish postpositional clauses `[' ile ilgili', ' ile ilgilidir', ' tarihinden itibaren', ' bittikten sonra', ...]`, English institutions `[' council', ' administration', ' agency', ' centre', ' commission', ' committee', ' conference']`).
+- *(Ready to transfer to Ubuntu for the `375 MB` TokSuite GPU showdown right after our active `WhiteMatter k=6` run completes.)*
