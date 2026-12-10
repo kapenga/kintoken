@@ -109,7 +109,8 @@ class ModernRoPEBlock(nn.Module):
     def __init__(self, d_model: int, n_heads: int, ffn_mult: float = 2.75, use_canon: bool = True,
                  is_first: bool = False, use_moe: bool = False, moe_experts: int = 8,
                  moe_topk: int = 2, use_ward_prior: bool = True,
-                 n_kv_heads: int = 0, share_kv: bool = False, use_grouped_mm: bool = False):
+                 n_kv_heads: int = 0, share_kv: bool = False, use_grouped_mm: bool = False,
+                 moe_h_exp: int = 0, mode_dim: int = 0):
         super().__init__()
         self.d_model = d_model
         self.n_heads = n_heads
@@ -158,10 +159,10 @@ class ModernRoPEBlock(nn.Module):
             # E=8,K=2 -> h_sh=768 + 2*512 = 1792; E=16,K=4 -> h_sh=768 + 4*256 = 1792!
             h_sh = max(256, int(round(d_model * 1.2 / 64.0)) * 64)
             h_routed_tot = max(256, int(round(d_model * 1.6 / 64.0)) * 64)
-            h_ex = max(128, (h_routed_tot // max(1, moe_topk) // 64) * 64)
+            h_ex = int(moe_h_exp) if (moe_h_exp and moe_h_exp > 0) else max(128, (h_routed_tot // max(1, moe_topk) // 64) * 64)
             self.moe = WardMoEFFN(d_model, n_experts=moe_experts, top_k=moe_topk,
                                   h_shared=h_sh, h_exp=h_ex, use_ward_prior=use_ward_prior,
-                                  use_grouped_mm=use_grouped_mm)
+                                  use_grouped_mm=use_grouped_mm, mode_dim=mode_dim)
             self.w13 = None
             self.w2 = None
         else:
@@ -173,7 +174,8 @@ class ModernRoPEBlock(nn.Module):
     def forward(self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                 attn_mask=None, doc_ids=None, doc_masks=None, v0: torch.Tensor = None,
                 ward_ema: torch.Tensor = None, prev_b: torch.Tensor = None,
-                shared_kv: tuple = None, block_mask=None, flex_fn=None):
+                shared_kv: tuple = None, block_mask=None, flex_fn=None,
+                mode_probs: torch.Tensor = None):
         B, S, D = x.shape
         h = self.n1(x)
         if self.canon_a is not None:
@@ -215,7 +217,7 @@ class ModernRoPEBlock(nn.Module):
         if self.canon_b is not None:
             h2 = _doc_causal_conv4(h2, self.canon_b, doc_ids=doc_ids, doc_masks=doc_masks)
         if self.moe is not None:
-            x = x + self.moe(h2, ward_ema=ward_ema, prev_b=prev_b)
+            x = x + self.moe(h2, ward_ema=ward_ema, prev_b=prev_b, mode_probs=mode_probs)
         else:
             u, g = self.w13(h2).chunk(2, dim=-1)
             x = x + self.w2(F.silu(u) * g)
@@ -458,6 +460,8 @@ class WardClusterLM(nn.Module):
         async_bus_hexp: int = 1024,
         concept_detail_groups: torch.Tensor = None,
         leaf_expert_rank: int = 96,
+        moe_h_exp: int = 0,
+        mode_detector: nn.Module = None,
         max_seq: int = 1024,
     ):
         super().__init__()
@@ -501,6 +505,19 @@ class WardClusterLM(nn.Module):
         self.delta_kdim = int(delta_kdim) if (delta_kdim and delta_kdim > 0) else int(delta_dim)
         self.async_bus_taps = tuple((int(a), int(b)) for a, b in async_bus_taps)
         self.use_leaf_experts = (concept_detail_groups is not None)
+        self.moe_h_exp = int(moe_h_exp)
+        if mode_detector is not None:
+            for p in mode_detector.parameters():
+                p.requires_grad_(False)
+            mode_detector.eval()
+            self.mode_detector = mode_detector
+            self.mode_dim = int(mode_detector.n_out)
+            self.mode_in_proj = nn.Linear(self.mode_dim, d_model, bias=False)
+            nn.init.zeros_(self.mode_in_proj.weight)
+        else:
+            self.mode_detector = None
+            self.mode_dim = 0
+            self.mode_in_proj = None
         self._flex_fn = None
         if self.use_flex_attn:
             from torch.nn.attention.flex_attention import flex_attention
@@ -643,6 +660,7 @@ class WardClusterLM(nn.Module):
                     use_ward_prior=self.ward_moe_prior,
                     n_kv_heads=self.n_kv_heads, share_kv=_is_shared_kv(li),
                     use_grouped_mm=self.use_grouped_mm,
+                    moe_h_exp=self.moe_h_exp, mode_dim=self.mode_dim,
                 )
                 for li in range(n_layers)
             ])
@@ -900,6 +918,13 @@ class WardClusterLM(nn.Module):
         prev_mode = _shift_prev_k(modes, 1, 6, doc_ids=doc_ids) if (self.use_ortho and modes is not None) else None
         if prev_mode is not None:
             x_core = x_core + self.emb_ortho(prev_mode).to(dt)
+        if self.mode_detector is not None:
+            with torch.no_grad():
+                _, _, mode_probs = self.mode_detector(toks, doc_ids=doc_ids, modes=modes)
+            mode_probs = mode_probs.to(dt)
+            x_core = x_core + self.mode_in_proj(mode_probs)
+        else:
+            mode_probs = None
         if self.in_norm is not None:
             x_core = self.in_norm(x_core)
         prev_det = self.prev_det_proj(det_emb1)
@@ -981,6 +1006,7 @@ class WardClusterLM(nn.Module):
                     x, cos, sin, attn_mask=a_mask, doc_ids=doc_ids, doc_masks=doc_masks,
                     v0=v0, ward_ema=ward_ema, prev_b=prev_b,
                     shared_kv=s_kv, block_mask=b_mask, flex_fn=self._flex_fn,
+                    mode_probs=mode_probs,
                 )
                 kv_bank[li] = kv_cur
                 if self.engram_gates is not None and str(li) in self.engram_gates:
@@ -1576,6 +1602,8 @@ def main():
     ap.add_argument("--async-bus-hexp", type=int, default=1024, help="SwiGLU hidden dim per AsyncThinBusSpecialist expert")
     ap.add_argument("--leaf-experts", action="store_true", help="Enable G=4 Concept-Group Partitioned Detail Sub-NNs in Level-2 Leaf Head")
     ap.add_argument("--leaf-expert-rank", type=int, default=96, help="Bottleneck rank per ConceptGroupLeafExpert")
+    ap.add_argument("--moe-h-exp", type=int, default=0, help="Explicit SwiGLU hidden dim per routed MoE expert (0 = auto iso-FLOP)")
+    ap.add_argument("--mode-detector-ckpt", type=str, default="", help="Path to pre-trained frozen IGMA CausalModeDetector (.pt) for Layer-0..11 switchboard routing")
     ap.add_argument("--use-muon", action="store_true")
     ap.add_argument("--muon-lr", type=float, default=2.0e-3)
     ap.add_argument("--lr", type=float, default=2.0e-3)
@@ -1606,6 +1634,22 @@ def main():
     f4, l4, blen, raw_b = load_brt_bytes_u32(args.data_dir / args.brt)
     c_detail_grp = build_concept_detail_groups(cut, raw_b) if args.leaf_experts else None
     async_taps = tuple(tuple(int(z) for z in p.split(":")) for p in args.async_bus_taps.split(",") if p.strip())
+    mode_det = None
+    if args.mode_detector_ckpt:
+        try:
+            from mode_detector import CausalModeDetector, build_vocab_char_features
+        except ImportError:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "igma"))
+            from igma.specialists.mode_detector import CausalModeDetector, build_vocab_char_features
+        V_tmp = int(geom["V"])
+        l2c_det = torch.full((V_tmp + 1,), int(cut["C"]), dtype=torch.long)
+        l2c_det[:V_tmp] = cut["leaf_to_concept"].long()
+        ch_feats = build_vocab_char_features(raw_b)
+        mode_det = CausalModeDetector(l2c_det, ch_feats, bos_id=V_tmp)
+        ck_md = torch.load(args.mode_detector_ckpt, map_location="cpu", weights_only=False)
+        mode_det.load_state_dict(ck_md["state_dict"], strict=True)
+        print(f"[MODE-DET] Loaded frozen IGMA Switchboard: {args.mode_detector_ckpt} "
+              f"({sum(p.numel() for p in mode_det.parameters()):,} params, out={mode_det.n_out})", flush=True)
 
     soft_proto = torch.load(args.data_dir / args.moe_soft_proto, map_location="cpu", weights_only=False) if args.moe_soft_proto else None
     if args.ortho_factor:
@@ -1661,6 +1705,8 @@ def main():
         async_bus_hexp=args.async_bus_hexp,
         concept_detail_groups=c_detail_grp,
         leaf_expert_rank=args.leaf_expert_rank,
+        moe_h_exp=args.moe_h_exp,
+        mode_detector=mode_det,
     ).to(device)
 
     n_tot = sum(p.numel() for p in model.parameters())

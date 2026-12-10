@@ -138,6 +138,7 @@ class WardMoEFFN(nn.Module):
         use_ward_prior: bool = True,
         bias_lr: float = 0.002,
         use_grouped_mm: bool = False,
+        mode_dim: int = 0,
     ):
         super().__init__()
         self.d_model = d_model
@@ -148,6 +149,7 @@ class WardMoEFFN(nn.Module):
         self.use_ward_prior = use_ward_prior
         self.bias_lr = bias_lr
         self.use_grouped_mm = bool(use_grouped_mm)
+        self.mode_dim = int(mode_dim)
 
         # 1. Always-active Shared Expert (universal syntax/grammar)
         self.sh_w13 = nn.Linear(d_model, 2 * h_shared, bias=False)
@@ -159,9 +161,14 @@ class WardMoEFFN(nn.Module):
         nn.init.normal_(self.exp_w13, std=0.02)
         nn.init.normal_(self.exp_w2, std=0.02 / math.sqrt(2.0 * 12.0))
 
-        # 3. Router + Optional Ward-Tree Causal EMA & Branch Prior
+        # 3. Router + Optional Ward-Tree Causal EMA & Branch Prior + Optional CausalModeDetector Prior!
         self.router = nn.Linear(d_model, n_experts, bias=False)
         nn.init.normal_(self.router.weight, std=0.02)
+        if self.mode_dim > 0:
+            self.mode_router = nn.Linear(self.mode_dim, n_experts, bias=False)
+            nn.init.normal_(self.mode_router.weight, std=0.05)
+        else:
+            self.mode_router = None
         if use_ward_prior:
             self.ward_ema_gamma = nn.Parameter(torch.tensor(0.50))
             self.ward_prev_beta = nn.Parameter(torch.tensor(0.25))
@@ -180,7 +187,8 @@ class WardMoEFFN(nn.Module):
         self.register_buffer("expert_bias", torch.zeros(n_experts, dtype=torch.float32))
         self.register_buffer("last_load", torch.full((n_experts,), 1.0 / n_experts, dtype=torch.float32))
 
-    def forward(self, h: torch.Tensor, ward_ema: torch.Tensor = None, prev_b: torch.Tensor = None) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, ward_ema: torch.Tensor = None, prev_b: torch.Tensor = None,
+                mode_probs: torch.Tensor = None) -> torch.Tensor:
         # h: [B, S, D] (already RMSNorm'd + Canon'd!)
         dt = h.dtype
         B, S, D = h.shape
@@ -191,6 +199,8 @@ class WardMoEFFN(nn.Module):
 
         # Router logits (in fp32 for crisp top-k & softmax)
         r_logits = self.router(h).float()  # [B, S, E]
+        if self.mode_router is not None and mode_probs is not None:
+            r_logits = r_logits + self.mode_router(mode_probs.to(self.mode_router.weight.dtype)).float()
         if self.use_ward_prior and ward_ema is not None:
             r_logits = r_logits + self.ward_ema_gamma.float() * torch.log(ward_ema.float() + 0.02)
             if prev_b is not None:

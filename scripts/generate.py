@@ -159,7 +159,7 @@ def _conv4_step(x_cur: torch.Tensor, ring: torch.Tensor, w: torch.Tensor) -> tup
     return out, new_ring
 
 
-def _moe_step_b1(moe, h: torch.Tensor) -> torch.Tensor:
+def _moe_step_b1(moe, h: torch.Tensor, mode_probs: torch.Tensor = None) -> torch.Tensor:
     """Zero-sort, zero-CPU-sync single-token MoE decode for B=1 (CUDA-Graph safe!).
     h: [1, D] -> out: [1, D]. Mathematically identical to WardMoEFFN.forward at B=1, S=1!
     """
@@ -168,6 +168,8 @@ def _moe_step_b1(moe, h: torch.Tensor) -> torch.Tensor:
     out_sh = moe.sh_w2(F.silu(u_sh) * g_sh)
 
     r_logits = moe.router(h).float()  # [1, E]
+    if getattr(moe, "mode_router", None) is not None and mode_probs is not None:
+        r_logits = r_logits + moe.mode_router(mode_probs.to(moe.mode_router.weight.dtype)).float()
     disp = r_logits + moe.expert_bias.view(1, -1)
     top_idx = disp.topk(moe.top_k, dim=-1).indices[0]  # [K]
     top_raw = r_logits[0, top_idx]                     # [K]
@@ -262,6 +264,8 @@ class DecodeState:
             k: dg.init_state(batch_size=1, device=device)
             for k, dg in (model.delta_gates.items() if getattr(model, "delta_gates", None) is not None else [])
         }
+        md = getattr(model, "mode_detector", None)
+        self.mode_state = md.init_decode_state(1, device, dtype) if md is not None else torch.zeros((1, 1, 1), device=device, dtype=dtype)
         # Pre-allocate static causal mask [1, 1, 1, max_seq] & pos indices
         self.pos_arange = torch.arange(max_seq, device=device, dtype=torch.long)
         # History buffers for exact rolling InDocCopy
@@ -290,6 +294,7 @@ class DecodeState:
             self.eng_ring[k].zero_()
         for k in self.delta_state:
             self.delta_state[k].zero_()
+        self.mode_state.zero_()
         self.hist_toks.fill_(bos_id)
         self.hist_c.fill_(bos_c)
         self.hist_prev1.fill_(bos_id)
@@ -380,6 +385,7 @@ class KinTokenGenerator:
         canon_b_rings: list[torch.Tensor],
         eng_rings: list[torch.Tensor],
         delta_states: list[torch.Tensor],
+        mode_state: torch.Tensor,
         pos_arange: torch.Tensor,
     ):
         """Pure tensor single-token backbone forward (fullgraph=True + explicit CUDA-Graph safe!)."""
@@ -409,6 +415,13 @@ class KinTokenGenerator:
             x_core = x_core + m.emb_tok_up(m.emb_tok_low(prev1_t).to(dt))
         if m.use_ortho:
             x_core = x_core + m.emb_ortho(prev_mode_t).to(dt)
+        if getattr(m, "mode_detector", None) is not None:
+            _, _, mode_probs, new_ms = m.mode_detector.step_decode(prev1_t, prev_mode_t if m.use_ortho else None, mode_state)
+            mode_state.copy_(new_ms)
+            mode_probs = mode_probs.to(dt)
+            x_core = x_core + m.mode_in_proj(mode_probs)
+        else:
+            mode_probs = None
         if m.in_norm is not None:
             x_core = m.in_norm(x_core)
         prev_det = m.prev_det_proj(det_emb1)
@@ -481,7 +494,7 @@ class KinTokenGenerator:
                 h2, new_rb = _conv4_step(h2, canon_b_rings[li], blk.canon_b)
                 canon_b_rings[li].copy_(new_rb)
             if blk.moe is not None:
-                x = x + _moe_step_b1(blk.moe, h2)
+                x = x + _moe_step_b1(blk.moe, h2, mode_probs=mode_probs)
             else:
                 u_f, g_f = blk.w13(h2).chunk(2, dim=-1)
                 x = x + blk.w2(F.silu(u_f) * g_f)
@@ -536,7 +549,7 @@ class KinTokenGenerator:
             for _ in range(3):
                 self._step_fn(
                     self._in_meta, state.k_cache, state.v_cache,
-                    state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.pos_arange,
+                    state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.mode_state, state.pos_arange,
                 )
         torch.cuda.current_stream(self.device).wait_stream(s)
         torch.cuda.synchronize(self.device)
@@ -545,7 +558,7 @@ class KinTokenGenerator:
         with torch.cuda.graph(g):
             outs = self._step_fn(
                 self._in_meta, state.k_cache, state.v_cache,
-                state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.pos_arange,
+                state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.mode_state, state.pos_arange,
             )
         torch.cuda.synchronize(self.device)
         self._cg = g
@@ -574,7 +587,7 @@ class KinTokenGenerator:
             delta_states = [state.delta_state[k] for k in self._delta_keys]
             h_core, prev_det, e_ngram, logits_c = self._step_fn(
                 self._in_meta, state.k_cache, state.v_cache,
-                state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.pos_arange,
+                state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.mode_state, state.pos_arange,
             )
 
         # Exact rolling InDocCopy Concept boost (over j < t)
@@ -876,6 +889,19 @@ def load_model_from_ckpt(ckpt_path: Path, data_dir: Path):
     ot = torch.from_numpy(np.fromfile(data_dir / "tok_ortho_type.u8", dtype=np.uint8).copy()) if a.get("ortho_factor", False) else None
     olp = torch.from_numpy(np.fromfile(data_dir / "tok_mode_logprior.f32", dtype=np.float32).reshape(V, 6).copy()) if a.get("ortho_factor", False) else None
     eng_layers = tuple(int(x) for x in str(a.get("engram_layers", "0,3,7")).split(",") if x.strip())
+    mode_det = None
+    if a.get("mode_detector_ckpt", "") or any(k.startswith("mode_detector.") for k in ck["model"].keys()):
+        try:
+            from mode_detector import CausalModeDetector, build_vocab_char_features
+        except ImportError:
+            sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "igma"))
+            from igma.specialists.mode_detector import CausalModeDetector, build_vocab_char_features
+        l2c_det = ck["model"].get("mode_detector.leaf_to_concept")
+        if l2c_det is None:
+            l2c_det = torch.full((V + 1,), int(cut["C"]), dtype=torch.long)
+            l2c_det[:V] = cut["leaf_to_concept"].long()
+        ch_feats = build_vocab_char_features(raw_b)
+        mode_det = CausalModeDetector(l2c_det, ch_feats, bos_id=V)
 
     model = WardClusterLM(
         geom, cut, extras, f4, l4, blen,
@@ -913,6 +939,8 @@ def load_model_from_ckpt(ckpt_path: Path, data_dir: Path):
         async_bus_hexp=a.get("async_bus_hexp", 1024),
         concept_detail_groups=c_detail_grp,
         leaf_expert_rank=a.get("leaf_expert_rank", 96),
+        moe_h_exp=a.get("moe_h_exp", 0),
+        mode_detector=mode_det,
     )
     model.load_state_dict(ck["model"], strict=True)
     return model, ck
