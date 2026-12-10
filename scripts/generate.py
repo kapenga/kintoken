@@ -258,6 +258,10 @@ class DecodeState:
             k: torch.zeros((1, 3, self.D), device=device, dtype=dtype)
             for k in (model.engram_gates.keys() if model.engram_gates is not None else [])
         }
+        self.delta_state = {
+            k: dg.init_state(batch_size=1, device=device)
+            for k, dg in (model.delta_gates.items() if getattr(model, "delta_gates", None) is not None else [])
+        }
         # Pre-allocate static causal mask [1, 1, 1, max_seq] & pos indices
         self.pos_arange = torch.arange(max_seq, device=device, dtype=torch.long)
         # History buffers for exact rolling InDocCopy
@@ -284,6 +288,8 @@ class DecodeState:
             self.canon_b_ring[li].zero_()
         for k in self.eng_ring:
             self.eng_ring[k].zero_()
+        for k in self.delta_state:
+            self.delta_state[k].zero_()
         self.hist_toks.fill_(bos_id)
         self.hist_c.fill_(bos_c)
         self.hist_prev1.fill_(bos_id)
@@ -347,6 +353,8 @@ class KinTokenGenerator:
 
         self._eng_keys = tuple(model.engram_gates.keys()) if model.engram_gates is not None else ()
         self._eng_key_to_idx = {k: i for i, k in enumerate(self._eng_keys)}
+        self._delta_keys = tuple(model.delta_gates.keys()) if getattr(model, "delta_gates", None) is not None else ()
+        self._delta_key_to_idx = {k: i for i, k in enumerate(self._delta_keys)}
         self._kv_share_src = tuple(getattr(model, "kv_share_src", [-1] * model.n_layers))
         self._is_global_layer = tuple(getattr(model, "is_global_layer", [True] * model.n_layers))
 
@@ -370,6 +378,7 @@ class KinTokenGenerator:
         canon_a_rings: list[torch.Tensor],
         canon_b_rings: list[torch.Tensor],
         eng_rings: list[torch.Tensor],
+        delta_states: list[torch.Tensor],
         pos_arange: torch.Tensor,
     ):
         """Pure tensor single-token backbone forward (fullgraph=True + explicit CUDA-Graph safe!)."""
@@ -487,6 +496,13 @@ class KinTokenGenerator:
                 eng_rings[ei].copy_(new_re)
                 x = x + eg.out_gate.to(dt) * F.silu(eg.conv_norm(out_e))
 
+            if s_li in self._delta_key_to_idx:
+                di = self._delta_key_to_idx[s_li]
+                dg = m.delta_gates[s_li]
+                is_start = (pos_idx == 0)
+                x, new_ds = dg.forward_step(x, delta_states[di], is_doc_start=is_start)
+                delta_states[di].copy_(new_ds)
+
         block_states.append(x)
         x = m.attn_res.mix(len(block_states) - 2, [s.unsqueeze(1) for s in block_states]).squeeze(1)
         h_core = m.out_norm(x)  # [1, D]
@@ -497,6 +513,7 @@ class KinTokenGenerator:
         if self._cg is not None and self._cg_state is state:
             return
         eng_rings = [state.eng_ring[k] for k in self._eng_keys]
+        delta_states = [state.delta_state[k] for k in self._delta_keys]
         # Warmup compiled graph on side stream before CUDA Graph capture
         s = torch.cuda.Stream(device=self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
@@ -504,7 +521,7 @@ class KinTokenGenerator:
             for _ in range(3):
                 self._step_fn(
                     self._in_meta, state.k_cache, state.v_cache,
-                    state.canon_a_ring, state.canon_b_ring, eng_rings, state.pos_arange,
+                    state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.pos_arange,
                 )
         torch.cuda.current_stream(self.device).wait_stream(s)
         torch.cuda.synchronize(self.device)
@@ -513,7 +530,7 @@ class KinTokenGenerator:
         with torch.cuda.graph(g):
             outs = self._step_fn(
                 self._in_meta, state.k_cache, state.v_cache,
-                state.canon_a_ring, state.canon_b_ring, eng_rings, state.pos_arange,
+                state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.pos_arange,
             )
         torch.cuda.synchronize(self.device)
         self._cg = g
@@ -539,9 +556,10 @@ class KinTokenGenerator:
         else:
             self._in_meta.copy_(meta_cpu, non_blocking=True)
             eng_rings = [state.eng_ring[k] for k in self._eng_keys]
+            delta_states = [state.delta_state[k] for k in self._delta_keys]
             h_core, prev_det, e_ngram, logits_c = self._step_fn(
                 self._in_meta, state.k_cache, state.v_cache,
-                state.canon_a_ring, state.canon_b_ring, eng_rings, state.pos_arange,
+                state.canon_a_ring, state.canon_b_ring, eng_rings, delta_states, state.pos_arange,
             )
 
         # Exact rolling InDocCopy Concept boost (over j < t)
@@ -864,6 +882,9 @@ def load_model_from_ckpt(ckpt_path: Path, data_dir: Path):
         kv_share_mode=a.get("kv_share_mode", "none"),
         swa_window=a.get("swa_window", 0),
         swa_global_every=a.get("swa_global_every", 4),
+        delta_layers=tuple(int(x) for x in str(a.get("delta_layers", "")).split(",") if x.strip()),
+        delta_heads=a.get("delta_heads", 4),
+        delta_dim=a.get("delta_dim", 32),
     )
     model.load_state_dict(ck["model"], strict=True)
     return model, ck

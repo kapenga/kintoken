@@ -43,6 +43,18 @@ from muon_opt import MuonWithAuxAdamW
 from ward_moe import build_ward_branch_map, compute_causal_ward_ema, WardMoEFFN
 from whitematter_backbone import WhiteMatterBackbone
 
+# Optional IGMA specialist modules (sibling repo ../igma or local copy alongside ward_cluster_lm.py)
+_igma_root = Path(__file__).resolve().parent.parent.parent / "igma"
+if _igma_root.exists() and str(_igma_root) not in sys.path:
+    sys.path.insert(0, str(_igma_root))
+try:
+    from igma.specialists.delta_memory import FastWeightDeltaMemory
+except ImportError:
+    try:
+        from delta_memory import FastWeightDeltaMemory
+    except ImportError:
+        FastWeightDeltaMemory = None
+
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     x1, x2 = x[..., ::2], x[..., 1::2]
@@ -425,6 +437,9 @@ class WardClusterLM(nn.Module):
         swa_global_every: int = 4,
         use_grouped_mm: bool = False,
         use_flex_attn: bool = False,
+        delta_layers: tuple = (),
+        delta_heads: int = 4,
+        delta_dim: int = 32,
         max_seq: int = 1024,
     ):
         super().__init__()
@@ -462,6 +477,9 @@ class WardClusterLM(nn.Module):
         self.swa_global_every = max(1, int(swa_global_every))
         self.use_grouped_mm = bool(use_grouped_mm)
         self.use_flex_attn = bool(use_flex_attn)
+        self.delta_layers = tuple(int(x) for x in delta_layers)
+        self.delta_heads = int(delta_heads)
+        self.delta_dim = int(delta_dim)
         self._flex_fn = None
         if self.use_flex_attn:
             from torch.nn.attention.flex_attention import flex_attention
@@ -644,6 +662,22 @@ class WardClusterLM(nn.Module):
             self.ward_engram = None
             self.engram_gates = None
             self.engram_det_proj = None
+
+        # =====================================================================
+        # PART 3B: IGMA FastWeightDeltaMemory Specialist (O(1) Associative In-Doc Binding!)
+        # =====================================================================
+        if len(self.delta_layers) > 0:
+            assert FastWeightDeltaMemory is not None, "FastWeightDeltaMemory not found (ensure igma repo or delta_memory.py is on path!)"
+            self.delta_gates = nn.ModuleDict({
+                str(li): FastWeightDeltaMemory(
+                    d_model=d_model, n_heads=self.delta_heads,
+                    d_k=self.delta_dim, d_v=self.delta_dim,
+                    chunk_size=64, init_gate=0.05,
+                )
+                for li in self.delta_layers
+            })
+        else:
+            self.delta_gates = None
 
         # Optional Stack-Native S=2,048 Super-Cluster Multi-Token Prediction (t+2..t+1+K, zero inference cost!)
         if self.super_mtp > 0:
@@ -907,6 +941,8 @@ class WardClusterLM(nn.Module):
                 kv_bank[li] = kv_cur
                 if self.engram_gates is not None and str(li) in self.engram_gates:
                     x = self.engram_gates[str(li)](x, e_ngram, doc_ids=doc_ids, doc_masks=doc_masks)
+                if self.delta_gates is not None and str(li) in self.delta_gates:
+                    x = self.delta_gates[str(li)](x, doc_ids=doc_ids)
             block_states.append(x)
             x = self.attn_res.mix(len(block_states) - 2, block_states)
         else:
@@ -1222,7 +1258,7 @@ def verify_zero_leak_cpu(model: WardClusterLM, data_dir: Path, device):
     # Temporarily perturb zero-init weights so EVERY path (incl. OrthoMode, InDocCopy & v2 heads!) is tested non-trivially!
     saved = {}
     for nm, p in model.named_parameters():
-        if any(k in nm for k in ("canon_", "attn_res.queries", "emb_tok_low", "emb_tok_id", "leaf_out_u", "mem_gain", "ortho_w2", "ortho_tok_delta", "copy_c_gate", "copy_l_gate")):
+        if any(k in nm for k in ("canon_", "attn_res.queries", "emb_tok_low", "emb_tok_id", "leaf_out_u", "mem_gain", "ortho_w2", "ortho_tok_delta", "copy_c_gate", "copy_l_gate", "delta_gates.")):
             saved[nm] = p.data.clone()
             torch.manual_seed(123)
             p.data.add_(torch.randn_like(p.data) * 0.5)
@@ -1470,6 +1506,9 @@ def main():
     ap.add_argument("--grouped-mm", action="store_true", help="Use zero-sync torch._grouped_mm for MoE expert dispatch on CUDA bf16")
     ap.add_argument("--flex-attn", action="store_true", help="Use PyTorch FlexAttention BlockMask for packed doc-isolated attention on CUDA")
     ap.add_argument("--compile", action="store_true", help="torch.compile ModernRoPE blocks on CUDA after CPU fp32 zero-leak gate")
+    ap.add_argument("--delta-layers", type=str, default="", help="IGMA FastWeightDeltaMemory injection layers (e.g. '2,7')")
+    ap.add_argument("--delta-heads", type=int, default=4, help="IGMA FastWeightDeltaMemory heads per injection layer")
+    ap.add_argument("--delta-dim", type=int, default=32, help="IGMA FastWeightDeltaMemory key/value dim per head")
     ap.add_argument("--use-muon", action="store_true")
     ap.add_argument("--muon-lr", type=float, default=2.0e-3)
     ap.add_argument("--lr", type=float, default=2.0e-3)
@@ -1543,6 +1582,9 @@ def main():
         swa_global_every=args.swa_global_every,
         use_grouped_mm=args.grouped_mm,
         use_flex_attn=args.flex_attn,
+        delta_layers=tuple(int(x) for x in args.delta_layers.split(",") if x.strip()),
+        delta_heads=args.delta_heads,
+        delta_dim=args.delta_dim,
     ).to(device)
 
     n_tot = sum(p.numel() for p in model.parameters())
@@ -1565,6 +1607,9 @@ def main():
         print("[COMPILE] Compiling ModernRoPEBlock modules in-place (dynamic=True)...", flush=True)
         for li in range(len(model.blocks)):
             model.blocks[li].compile(dynamic=True)
+        if model.delta_gates is not None:
+            for k in model.delta_gates:
+                model.delta_gates[k].compile(dynamic=True)
 
     toks_mm = np.fromfile(args.data_dir / "train3gb_toks.u32", dtype=np.uint32)
     modes_mm = np.fromfile(args.data_dir / "train3gb_mode.u8", dtype=np.uint8) if args.ortho_factor else None
