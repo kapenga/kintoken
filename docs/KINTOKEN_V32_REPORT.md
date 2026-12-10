@@ -125,3 +125,15 @@ Running the exact same `scripts/build_kintoken_v32.py` driver **100% from scratc
 | `T1e` + `--compile --flex-attn --grouped-mm` | `87.7M` | `30.0 KB/tok` (`1×`) | **`21.21k tok/s`** | **`1.35×` / `1.23×`** | **`10.38 GB`** | **`7.6099`** |
 | `T2a` + GQA (`--n-kv-heads 2`, `5×` less KV) | `79.8M` | **`6.0 KB/tok` (`5×`)** | **`21.82k tok/s`** | **`1.39×` / `1.27×`** | **`9.97 GB`** | `7.6068` |
 | `T2b` + GQA-2 + 1-Pass CLA-2 (`--kv-share-mode pairs`) | **`78.9M`** | **`3.0 KB/tok` (`10×`)** | **`21.76k tok/s`** | **`1.39×` / `1.27×`** | **`9.92 GB`** | `7.6001` |
+
+#### Measured Local Batch=1 Decode Speed (`scripts/generate.py`, RTX 5000 Ada, Pure `bf16`, Zero Quantization)
+
+- **Exact Incremental KV-Cache Parity vs Full-Sequence `encode_streams()` (`fp32`, `S=32`):** `max_h_err = 1.31e-6`, `max_lc_err = 1.05e-5`; **CUDA-Graph vs Eager (`bf16`):** `32/32` (`100.0%`) exact teacher-forced argmax match.
+- **`Super-MTP-2` Free Lookahead (`S = 2,022` Super-Clusters on held-out STEM dev):** `t+2: 41.7% top-1 / 65.8% top-5` | `t+3: 32.3% top-1 / 55.1% top-5`.
+
+| Local Decode Engine (`B=1`, `bf16`) | `ctx = 1024` KV | `ctx = 1024` Speed | `ctx = 4096` KV | `ctx = 4096` Speed |
+|---|---:|---:|---:|---:|
+| Trained `v3.2` MHA (Eager KV-Cache) | `31.46 MB` | `107.0 tok/s` (`9.35 ms/tok`) | — | — |
+| Trained `v3.2` MHA (**CUDA-Graph**) | `31.46 MB` | **`442.0 tok/s`** (`2.26 ms/tok`, `2,006 B/s` prose) | `125.83 MB` | `250.6 tok/s` (`3.99 ms/tok`) |
+| `T2a` `GQA-2` (`5×` less KV, **CUDA-Graph**) | `6.29 MB` | **`658.6 tok/s`** (`1.52 ms/tok`, **`+49%`**) | `25.17 MB` | `415.2 tok/s` (`2.41 ms/tok`, **`+66%`**) |
+| **`T2b` `GQA-2 + CLA-2` (`10×` less KV, CUDA-Graph)** | **`3.15 MB`** | **`686.9 tok/s`** (`1.46 ms/tok`, **`+55%`**) | **`12.58 MB`** | **`473.2 tok/s`** (`2.11 ms/tok`, **`+89%`**) |
