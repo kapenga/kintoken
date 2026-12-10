@@ -41,6 +41,7 @@ from utils import RMSNorm, load_brt_bytes_u32, LANG_NAMES, CausalRoPEBlockV2
 from ward_engram import build_ward_super_map, _shift_prev_k, _hash_ngram, WardEngramLayerGate
 from muon_opt import MuonWithAuxAdamW
 from ward_moe import build_ward_branch_map, compute_causal_ward_ema, WardMoEFFN
+from whitematter_backbone import WhiteMatterBackbone
 
 
 def apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -384,6 +385,12 @@ class WardClusterLM(nn.Module):
         in_doc_copy: bool = False,
         super_mtp: int = 0,
         super_mtp_weight: float = 0.15,
+        use_white_matter: bool = False,
+        wm_kv_channels: int = 6,
+        wm_kv_heads: int = 0,
+        wm_passes: int = 3,
+        wm_grad_passes: int = 2,
+        wm_cyclic_groups: int = 8,
         max_seq: int = 1024,
     ):
         super().__init__()
@@ -394,7 +401,8 @@ class WardClusterLM(nn.Module):
         self.d_model = d_model; self.n_layers = n_layers; self.n_heads = n_heads
         self.d_leaf = d_leaf; self.leaf_rank = leaf_rank; self.tok_in_rank = tok_in_rank
         self.softcap = softcap
-        self.modern_backbone = modern_backbone or use_moe
+        self.use_white_matter = use_white_matter
+        self.modern_backbone = (modern_backbone or use_moe) and (not use_white_matter)
         self.use_engram_v2 = engram_v2 or engram_v3
         self.engram_v3 = engram_v3
         self.engram_dropout = float(engram_dropout)
@@ -511,7 +519,21 @@ class WardClusterLM(nn.Module):
         self.register_buffer("rope_cos", ang.cos(), persistent=False)
         self.register_buffer("rope_sin", ang.sin(), persistent=False)
 
-        if self.modern_backbone:
+        if self.use_white_matter:
+            self.wm_backbone = WhiteMatterBackbone(
+                d_model=d_model, n_layers=n_layers, n_heads=n_heads,
+                num_kv_channels=wm_kv_channels,
+                n_kv_heads=(wm_kv_heads if wm_kv_heads > 0 else n_heads),
+                num_passes=wm_passes, num_grad_passes=wm_grad_passes,
+                cyclic_groups=wm_cyclic_groups,
+                ffn_mult=2.75, use_moe=self.use_moe, moe_experts=moe_experts, moe_topk=moe_topk,
+            )
+            self.blocks = nn.ModuleList()
+            self.attn_res = None
+            if self.in_norm is None:
+                self.in_norm = RMSNorm(d_model)
+        elif self.modern_backbone:
+            self.wm_backbone = None
             self.blocks = nn.ModuleList([
                 ModernRoPEBlock(
                     d_model, n_heads, ffn_mult=2.75, use_canon=True, is_first=(li == 0),
@@ -524,6 +546,7 @@ class WardClusterLM(nn.Module):
             self.n_res_blocks = max(1, (n_layers + self.blk_size - 1) // self.blk_size)
             self.attn_res = BlockAttnRes(d_model, self.n_res_blocks)
         else:
+            self.wm_backbone = None
             self.blocks = nn.ModuleList([CausalRoPEBlockV2(d_model, n_heads, ffn_mult=2.75) for _ in range(n_layers)])
             self.attn_res = None
         self.out_norm = RMSNorm(d_model)
@@ -537,10 +560,16 @@ class WardClusterLM(nn.Module):
                 use_ortho=self.engram_ortho, fused_table=self.fused_engram,
                 v3_mode=self.engram_v3, dropout=self.engram_dropout,
             )
-            self.engram_gates = nn.ModuleDict({
-                str(li): WardEngramLayerGate(self.ward_engram.e_dim, d_model, init_gate=0.05)
-                for li in self.engram_layers
-            })
+            if self.use_white_matter:
+                self.engram_gates = nn.ModuleDict({
+                    "in": WardEngramLayerGate(self.ward_engram.e_dim, d_model, init_gate=0.05),
+                    "out": WardEngramLayerGate(self.ward_engram.e_dim, d_model, init_gate=0.05),
+                })
+            else:
+                self.engram_gates = nn.ModuleDict({
+                    str(li): WardEngramLayerGate(self.ward_engram.e_dim, d_model, init_gate=0.05)
+                    for li in self.engram_layers
+                })
             if self.engram_to_detail:
                 self.engram_det_proj = nn.Linear(self.ward_engram.e_dim, 128, bias=False)
                 nn.init.normal_(self.engram_det_proj.weight, std=0.02)
@@ -758,7 +787,14 @@ class WardClusterLM(nn.Module):
 
         x = x_core
         v0 = None
-        if self.modern_backbone:
+        if self.use_white_matter:
+            doc_masks = _precompute_doc_masks(doc_ids, S, dt)
+            if self.engram_gates is not None and "in" in self.engram_gates:
+                x = self.engram_gates["in"](x, e_ngram, doc_ids=doc_ids, doc_masks=doc_masks)
+            x = self.wm_backbone(x, cos, sin, doc_ids=doc_ids)
+            if self.engram_gates is not None and "out" in self.engram_gates:
+                x = self.engram_gates["out"](x, e_ngram, doc_ids=doc_ids, doc_masks=doc_masks)
+        elif self.modern_backbone:
             doc_masks = _precompute_doc_masks(doc_ids, S, dt)
             block_states = [x_core]
             for li, blk in enumerate(self.blocks):
@@ -1302,6 +1338,12 @@ def main():
     ap.add_argument("--in-doc-copy", action="store_true", help="Strictly-causal in-doc dynamic n-gram copy pointer into Concept & Leaf logits (0 external index)")
     ap.add_argument("--super-mtp", type=int, default=0, help="Number of S=2,048 Super-Cluster Multi-Token Prediction heads (0=off)")
     ap.add_argument("--super-mtp-weight", type=float, default=0.15, help="Loss weight for Super-Cluster MTP auxiliary heads")
+    ap.add_argument("--white-matter", action="store_true", help="Use WhiteMatter all-to-all KV source mixing backbone (arXiv:2608.18486)")
+    ap.add_argument("--wm-kv-channels", type=int, default=6, help="Number of shared KV channels k (default 6 = half KV cache for 12L)")
+    ap.add_argument("--wm-kv-heads", type=int, default=0, help="Number of KV heads per channel (0 = match n_heads)")
+    ap.add_argument("--wm-passes", type=int, default=3, help="Total cyclic passes (default 3 = 1 detached + 2 grad)")
+    ap.add_argument("--wm-grad-passes", type=int, default=2, help="Number of differentiated cyclic passes")
+    ap.add_argument("--wm-cyclic-groups", type=int, default=8, help="Interleaved cyclic token groups G")
     ap.add_argument("--use-muon", action="store_true")
     ap.add_argument("--muon-lr", type=float, default=2.0e-3)
     ap.add_argument("--lr", type=float, default=2.0e-3)
@@ -1362,6 +1404,12 @@ def main():
         in_doc_copy=args.in_doc_copy,
         super_mtp=args.super_mtp,
         super_mtp_weight=args.super_mtp_weight,
+        use_white_matter=args.white_matter,
+        wm_kv_channels=args.wm_kv_channels,
+        wm_kv_heads=args.wm_kv_heads,
+        wm_passes=args.wm_passes,
+        wm_grad_passes=args.wm_grad_passes,
+        wm_cyclic_groups=args.wm_cyclic_groups,
     ).to(device)
 
     n_tot = sum(p.numel() for p in model.parameters())

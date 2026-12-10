@@ -200,8 +200,8 @@ class WardMoEFFN(nn.Module):
         top_raw = r_logits.gather(-1, top_idx)                 # [B, S, K] unbiased!
         top_w = F.softmax(top_raw, dim=-1).to(dt)              # [B, S, K]
 
-        # Update DeepSeek-V3 load-balancing bias (no-grad, strictly outside autograd!)
-        if self.training:
+        # Update DeepSeek-V3 load-balancing bias (skip during checkpointed recomputation when _freeze_bias=True!)
+        if self.training and not getattr(self, "_freeze_bias", False):
             with torch.no_grad():
                 counts = torch.bincount(top_idx.reshape(-1), minlength=self.n_experts).float()
                 load = counts / counts.sum().clamp(min=1.0)
