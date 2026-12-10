@@ -815,7 +815,15 @@ def eval_super_mtp_accuracy(model: WardClusterLM, data_dir: Path, device: torch.
 # =============================================================================
 
 def load_model_from_ckpt(ckpt_path: Path, data_dir: Path):
-    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    import pathlib
+    _saved_posix = getattr(pathlib, "PosixPath", None)
+    if sys.platform == "win32":
+        pathlib.PosixPath = pathlib.WindowsPath
+    try:
+        ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    finally:
+        if sys.platform == "win32" and _saved_posix is not None:
+            pathlib.PosixPath = _saved_posix
     a = ck["args"]
     geom = torch.load(data_dir / a.get("geom", "geom_flat.pt"), map_location="cpu", weights_only=False)
     cut_name = a.get("cut", "cut_winner.pt")
