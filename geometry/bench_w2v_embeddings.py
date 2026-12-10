@@ -35,19 +35,26 @@ PROTECTED_V = 320  # 0..255 raw bytes + 256..319 special chat/think/lookup token
 
 
 def classify_sci_structural(raw_bytes: list[bytes], otypes: np.ndarray) -> np.ndarray:
-    """7 type-pure STEM structural classes so Code / LaTeX / Multi-Word / Ops never cross-contaminate."""
+    """Type- & script-pure structural classes so Code / LaTeX / Multi-Word / Arabic / CJK never cross-contaminate."""
     V = len(raw_bytes)
     cls = np.full(V, 6, dtype=np.int32)
     for v in range(PROTECTED_V, V):
         b = raw_bytes[v]
         ot = int(otypes[v])
+        bs = b.lstrip(b" ")
         if ot == 2:
             # LATIN_FULL: split single-word (class 0) vs multi-word phrase (class 1)
             cls[v] = 1 if (b" " in b[1:]) else 0
         elif ot == 3:
             cls[v] = 2  # SUBWORD_CASE
-        elif len(b.lstrip(b" ")) >= 2 and b.lstrip(b" ")[0] == ord("\\") and (65 <= b.lstrip(b" ")[1] <= 90 or 97 <= b.lstrip(b" ")[1] <= 122):
+        elif len(bs) >= 2 and bs[0] == ord("\\") and (65 <= bs[1] <= 90 or 97 <= bs[1] <= 122):
             cls[v] = 3  # LaTeX macro (\begin, \frac, \alpha, \mathbb, and leading-space " \frac")
+        elif any(0xE4 <= c <= 0xE9 for c in bs):
+            cls[v] = 8  # CJK Unified Ideographs (never mixed with Latin/Arabic!)
+        elif any(0xD8 <= c <= 0xDB for c in bs):
+            cls[v] = 7  # Arabic / Persian script (never mixed with Latin/CJK!)
+        elif any(0xC3 <= c <= 0xC9 for c in bs):
+            cls[v] = 9  # Latin-extended accented words (Italian/Turkish/French/German)
         elif all(c == 32 for c in b) or all(c in b"=!<>-+*/:&|^%" for c in b):
             cls[v] = 5  # Indentation runs & multi-char code/math operators
         elif any((65 <= c <= 90) or (97 <= c <= 122) or c == 95 for c in b):
@@ -354,8 +361,9 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
     n_sing_actual = int(is_sing.sum())
     C_mul = C_tgt - n_sing_actual
 
-    # Allocate C_mul across 7 type-pure classes by entropy-weighted count
-    rem_by_cls = {g: np.where((~is_sing) & (tcls == g))[0] for g in range(7)}
+    # Allocate C_mul across all type- & script-pure classes (0..9) by entropy-weighted count
+    N_CLS = 10
+    rem_by_cls = {g: np.where((~is_sing) & (tcls == g))[0] for g in range(N_CLS)}
     min_c = {g: (0 if len(ids) == 0 else max(1, int(math.ceil(len(ids) / max(1, max_K - 2))))) for g, ids in rem_by_cls.items()}
     # Weight allocation by sqrt(mass) * count^0.4 so dense classes get proportionally more concepts
     w_cls = {g: (0.0 if len(ids) == 0 else (float(freq_tr[ids].sum()) + 1.0) ** 0.45 * (len(ids) ** 0.55)) for g, ids in rem_by_cls.items()}
@@ -363,13 +371,13 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
     alloc = dict(min_c)
     extra = C_mul - sum(alloc.values())
     if extra > 0:
-        for g in range(7):
+        for g in range(N_CLS):
             alloc[g] += int(round(extra * w_cls[g] / max(tot_w, 1e-9)))
         while sum(alloc.values()) > C_mul:
-            g_max = max(range(7), key=lambda x: alloc[x] - min_c[x])
+            g_max = max(range(N_CLS), key=lambda x: alloc[x] - min_c[x])
             alloc[g_max] -= 1
         while sum(alloc.values()) < C_mul:
-            g_max = max(range(7), key=lambda x: len(rem_by_cls[x]) - alloc[x])
+            g_max = max(range(N_CLS), key=lambda x: len(rem_by_cls[x]) - alloc[x])
             alloc[g_max] += 1
 
     l2c = np.full(V, -1, dtype=np.int64)
@@ -379,7 +387,7 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
         next_cid += 1
 
     # Fast GPU/CPU Spherical K-Means + Capacity-Bounded Reassignment inside each structural class!
-    for g in range(7):
+    for g in range(N_CLS):
         ids = rem_by_cls[g]
         k_g = min(alloc[g], len(ids))
         if k_g <= 0:
@@ -441,6 +449,7 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
             l2c[int(tid)] = next_cid + int(inv_a[j])
         next_cid += len(uniq_a)
 
+    assert (l2c >= 0).all(), f"Unassigned leaves detected: {int((l2c < 0).sum())}"
     # Compact & sort C clusters by total freq descending
     uniq_c, inv_c = np.unique(l2c, return_inverse=True)
     C_obs = len(uniq_c)
@@ -451,12 +460,12 @@ def build_and_eval_cut(d: Path, emb_name: str, out_cut: str, C_tgt: int = 65536,
     remap[order_c] = np.arange(C_obs, dtype=np.int64)
     l2c_final = remap[inv_c]
 
-    # Build S=2,048 type-pure super-clusters (for Engram v3 & Super-MTP-2!)
+    # Build S=2,048 type- & script-pure super-clusters (for Engram v3 & Super-MTP-2!)
     S_TGT = 2048
     l2s = np.full(V, -1, dtype=np.int64)
     s_off = 0
     tot_f = float(freq_tr.sum()) + 1.0
-    for g in range(7):
+    for g in range(N_CLS):
         ids = np.where(tcls == g)[0]
         ks = min(len(ids), max(4, int(round(S_TGT * float(freq_tr[ids].sum()) / tot_f))))
         if ks <= 0: continue
@@ -704,7 +713,11 @@ def main():
             sw_res.append(sr)
         sw_sorted = sorted(sw_res, key=lambda x: x["o1_tot"])
         (args.dir / "w2v_nsing_sweep.json").write_text(json.dumps(sw_sorted, indent=2), encoding="utf-8")
-        print(f"\n[BEST n_sing] {sw_sorted[0]}", flush=True)
+        import shutil
+        best_cut = args.dir / sw_sorted[0]["cut"]
+        if best_cut.exists():
+            shutil.copy2(best_cut, args.dir / "cut_winner.pt")
+        print(f"\n[BEST n_sing] {sw_sorted[0]} -> copied to cut_winner.pt", flush=True)
 
 
 if __name__ == "__main__":

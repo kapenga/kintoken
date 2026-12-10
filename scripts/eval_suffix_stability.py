@@ -46,9 +46,9 @@ def decode_sci_mode_bytes(b: bytes, ot: int, m: int) -> bytes:
 
 def build_byte_map_kintoken(d: Path, dev_raw: bytes):
     _, _, _, raw_b = load_brt_bytes_u32(d / "vocab.brt")
-    ot = np.fromfile(d / "tok_ortho_type.u8", dtype=np.uint8)
     dev_id = np.fromfile(d / "dev_sym_id.u32", dtype=np.uint32)
-    dev_m = np.fromfile(d / "dev_sym_mode.u8", dtype=np.uint8)
+    ot = np.fromfile(d / "tok_ortho_type.u8", dtype=np.uint8) if (d / "tok_ortho_type.u8").exists() else np.zeros(len(raw_b), dtype=np.uint8)
+    dev_m = np.fromfile(d / "dev_sym_mode.u8", dtype=np.uint8) if (d / "dev_sym_mode.u8").exists() else np.zeros(len(dev_id), dtype=np.uint8)
     N = len(dev_raw)
     byte_tid = np.empty(N, dtype=np.uint32)
     byte_off = np.empty(N, dtype=np.uint8)
@@ -124,7 +124,7 @@ def _bytes_to_unicode():
     return dict(zip(bs, [chr(c) for c in cs]))
 
 
-def eval_stability(raw_bytes: bytes, byte_tid: np.ndarray, byte_off: np.ndarray, dom_ranges: list[tuple[int, int]], max_per_dom: int = 500_000):
+def eval_stability(raw_bytes: bytes, byte_tid: np.ndarray, byte_off: np.ndarray, dom_ranges: list[tuple[int, int]], domains: list[str], max_per_dom: int = 500_000):
     res = {}
     for k, (b0, b1) in enumerate(dom_ranges):
         seg_end = min(b1, b0 + max_per_dom)
@@ -151,7 +151,7 @@ def eval_stability(raw_bytes: bytes, byte_tid: np.ndarray, byte_off: np.ndarray,
                 tot_xl += 1
                 if eq_off: same_off_xl += 1
                 if eq_both: same_both_xl += 1
-        res[DOMAINS[k]] = {
+        res[domains[k]] = {
             "n12": tot_lcp12,
             "both_12": 100.0 * same_both_12 / max(tot_lcp12, 1),
             "off_12": 100.0 * same_off_12 / max(tot_lcp12, 1),
@@ -163,56 +163,70 @@ def eval_stability(raw_bytes: bytes, byte_tid: np.ndarray, byte_off: np.ndarray,
 
 
 def main():
-    t0 = time.time()
-    win_dir = Path(r"D:\corpus\sci_64gb_v1\windows")
+    import argparse
+    ap = argparse.ArgumentParser(description="Pillar-1 Suffix-Array Parsing Stability Gate (works on any corpus)")
+    ap.add_argument("target", nargs="?", default="", help="Optional tokenizer name/filter or path")
+    ap.add_argument("--dir", type=Path, default=None, help="Explicit tokenizer output directory")
+    ap.add_argument("--win-dir", type=Path, default=Path(r"D:\corpus\sci_64gb_v1\windows"), help="Directory containing dev_windows.bin, dev_lengths.u32, dev_langs.u8")
+    ap.add_argument("--domains", type=str, default=",".join(DOMAINS), help="Comma-separated domain/language names")
+    ap.add_argument("--kind", choices=["kt", "bpe"], default="kt", help="Tokenizer format when --dir is passed")
+    ap.add_argument("--max-per-dom", type=int, default=400_000)
+    args = ap.parse_args()
+
+    domains = [x.strip() for x in args.domains.split(",") if x.strip()]
+    win_dir = args.win_dir
     dev_raw = (win_dir / "dev_windows.bin").read_bytes()
     dev_lens = np.fromfile(win_dir / "dev_lengths.u32", dtype=np.uint32)
     dev_langs = np.fromfile(win_dir / "dev_langs.u8", dtype=np.uint8)
-    # Find contiguous domain byte ranges in dev_windows.bin (exact 2.0 MB each!)
+    # Find contiguous domain byte ranges in dev_windows.bin
     dom_ranges = []
-    off = 0
-    for k in range(5):
-        mask = (dev_langs == k)
-        idx = np.where(mask)[0]
+    for k in range(len(domains)):
+        idx = np.where(dev_langs == k)[0]
+        if len(idx) == 0:
+            continue
         b0 = int(dev_lens[:idx[0]].sum())
         b1 = b0 + int(dev_lens[idx].sum())
         dom_ranges.append((b0, b1))
 
-    models = [
-        ("BPE-32K (In-Domain)", Path(r"D:\tproxy\showdown\sci_bpe32k"), "bpe"),
-        ("KinToken v1 (448K)", Path(r"D:\tproxy\showdown\sci512k"), "kt"),
-        ("KinToken v2.1 (256K pure 2w)", Path(r"D:\tproxy\showdown\sci_v2_256k"), "kt"),
-        ("KinToken v2.2 (256K pure 1w)", Path(r"D:\tproxy\showdown\sci_v2_1word"), "kt"),
-        ("KinToken v2.3 (256K sync 2w)", Path(r"D:\tproxy\showdown\sci_v2_sync"), "kt"),
-        ("KinToken v2.4 (192K PMI-comp)", Path(r"D:\tproxy\showdown\sci_v2_pmi"), "kt"),
-        ("KinToken v3-c1 (192K 15GB-PMI)", Path(r"D:\tproxy\showdown\sci_v3_c1"), "kt"),
-        ("KinToken v3-c2 (256K 15GB-PMI)", Path(r"D:\tproxy\showdown\sci_v3_c2"), "kt"),
-        ("KinToken v3-c3 (256K 3P-clean)", Path(r"D:\tproxy\showdown\sci_v3_c3"), "kt"),
-        ("KinToken v3-c4 (256K 3P+term)", Path(r"D:\tproxy\showdown\sci_v3_c4"), "kt"),
-        ("KinToken v3.1 (128K->16K)", Path(r"D:\tproxy\showdown\sci_v31_128k"), "kt"),
-        ("KinToken v3.2 (128K->8K)", Path(r"D:\tproxy\showdown\sci_v32_128k"), "kt"),
-    ]
-    if len(sys.argv) >= 2:
-        flt = sys.argv[1]
-        matched = [m for m in models if flt in m[0] or flt in str(m[1])]
-        if not matched and Path(flt).exists():
-            matched = [(Path(flt).name, Path(flt), "kt")]
-        models = matched
+    if args.dir is not None:
+        models = [(args.dir.name, args.dir, args.kind)]
+    else:
+        models = [
+            ("BPE-32K (In-Domain)", Path(r"D:\tproxy\showdown\sci_bpe32k"), "bpe"),
+            ("KinToken v1 (448K)", Path(r"D:\tproxy\showdown\sci512k"), "kt"),
+            ("KinToken v2.1 (256K pure 2w)", Path(r"D:\tproxy\showdown\sci_v2_256k"), "kt"),
+            ("KinToken v2.2 (256K pure 1w)", Path(r"D:\tproxy\showdown\sci_v2_1word"), "kt"),
+            ("KinToken v2.3 (256K sync 2w)", Path(r"D:\tproxy\showdown\sci_v2_sync"), "kt"),
+            ("KinToken v2.4 (192K PMI-comp)", Path(r"D:\tproxy\showdown\sci_v2_pmi"), "kt"),
+            ("KinToken v3-c1 (192K 15GB-PMI)", Path(r"D:\tproxy\showdown\sci_v3_c1"), "kt"),
+            ("KinToken v3-c2 (256K 15GB-PMI)", Path(r"D:\tproxy\showdown\sci_v3_c2"), "kt"),
+            ("KinToken v3-c3 (256K 3P-clean)", Path(r"D:\tproxy\showdown\sci_v3_c3"), "kt"),
+            ("KinToken v3-c4 (256K 3P+term)", Path(r"D:\tproxy\showdown\sci_v3_c4"), "kt"),
+            ("KinToken v3.1 (128K->16K)", Path(r"D:\tproxy\showdown\sci_v31_128k"), "kt"),
+            ("KinToken v3.2 (128K->8K)", Path(r"D:\tproxy\showdown\sci_v32_128k"), "kt"),
+        ]
+        if args.target:
+            flt = args.target
+            matched = [m for m in models if flt in m[0] or flt in str(m[1])]
+            if not matched and Path(flt).exists():
+                matched = [(Path(flt).name, Path(flt), args.kind)]
+            models = matched
 
     for name, d, kind in models:
         tm = time.time()
         if kind == "bpe":
             bt, bo, _ = build_byte_map_bpe(d, win_dir, dev_raw)
         else:
-            bt, bo, _ = build_byte_map_kintoken(d, dev_raw)
-        res = eval_stability(dev_raw, bt, bo, dom_ranges, max_per_dom=400_000)
-        avg_b12 = np.mean([res[k]["both_12"] for k in DOMAINS])
-        avg_o12 = np.mean([res[k]["off_12"] for k in DOMAINS])
-        avg_bxl = np.mean([res[k]["both_xl"] for k in DOMAINS])
-        avg_oxl = np.mean([res[k]["off_xl"] for k in DOMAINS])
+            bt, bo, _ = build_byte_map_kintoken(d, win_dir, dev_raw) if False else build_byte_map_kintoken(d, dev_raw)
+        res = eval_stability(dev_raw, bt, bo, dom_ranges, domains, max_per_dom=args.max_per_dom)
+        active_doms = list(res.keys())
+        avg_b12 = np.mean([res[k]["both_12"] for k in active_doms])
+        avg_o12 = np.mean([res[k]["off_12"] for k in active_doms])
+        avg_bxl = np.mean([res[k]["both_xl"] for k in active_doms])
+        avg_oxl = np.mean([res[k]["off_xl"] for k in active_doms])
         print(f"\n=== {name} ({time.time()-tm:.1f}s) ===", flush=True)
         print(f"  OVERALL (LCP>=12): Same(ID+Off)={avg_b12:6.2f}% | SameOff={avg_o12:6.2f}% || Hard(DiffLeft): Same(ID+Off)={avg_bxl:6.2f}% | SameOff={avg_oxl:6.2f}%", flush=True)
-        for dm in DOMAINS:
+        for dm in active_doms:
             r = res[dm]
             print(f"    {dm:9s}: LCP>=12({r['n12']:6,d}) ID+Off={r['both_12']:6.2f}% Off={r['off_12']:6.2f}% | DiffLeft({r['n_xl']:6,d}) ID+Off={r['both_xl']:6.2f}% Off={r['off_xl']:6.2f}%", flush=True)
 

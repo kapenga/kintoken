@@ -30,6 +30,29 @@ See **[TOKENIZER_PRINCIPLES.md](TOKENIZER_PRINCIPLES.md)** for the theoretical f
 
 ---
 
+## One-Command End-to-End Driver (`scripts/build_kintoken_v32.py`)
+
+For full zero-dependency reproducibility on **any** corpus (auto-compiles C++20 tools on Linux or Windows, runs 15 GB discovery with native morphological subwords, 5-stage `--boundary-pure` EM + `100.000%` lossless dev verification, Pillar-1 Suffix-Array Stability Gate, co-occurrence streaming, and script-pure `8K` Core Concept cut `cut_winner.pt`):
+
+```bash
+# 5-Domain STEM (128K -> 8K):
+python -u scripts/build_kintoken_v32.py \
+  --lang-root /data/sci_64gb_v1/languages --win-dir /data/sci_64gb_v1/windows \
+  --out-dir /data/showdown/sci_v32_128k --domains math,arxiv,code,reasoning,english \
+  --vocab-size 131072 --concepts 8192 --discover-gb-per-dom 3.0 --cooc-gb-per-dom 5.0 --min-comp-ndom 2
+
+# 5-Language TokSuite (128K -> 8K):
+python -u scripts/build_kintoken_v32.py \
+  --lang-root /data/toksuite/learning-64gb-v1/languages --win-dir /data/toksuite/windows \
+  --out-dir /data/showdown/toksuite_v32_128k --domains fw_edu,ita_Latn,tur_Latn,fas_Arab,cmn_Hani \
+  --vocab-size 131072 --concepts 8192 --discover-gb-per-dom 3.0 --cooc-gb-per-dom 3.0 \
+  --min-comp-ndom 1 --n-sing 4000 --sweep-nsing 3000,4000,4500,5500
+```
+
+See **[KINTOKEN_V32_REPORT.md](KINTOKEN_V32_REPORT.md)** for the complete rationale and benchmark results.
+
+---
+
 ## Exact 5-Step Reproducible Build Commands
 
 ### Step 0 — Compile the 3 Cross-Platform C++20 Binaries

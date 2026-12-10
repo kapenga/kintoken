@@ -55,6 +55,38 @@ static inline bool is_ascii_lo(uint8_t c) { return c >= 'a' && c <= 'z'; }
 static inline bool is_ascii_alpha(uint8_t c) { return is_ascii_up(c) || is_ascii_lo(c); }
 static inline bool is_ascii_digit(uint8_t c) { return c >= '0' && c <= '9'; }
 
+static inline size_t utf8_cp_len(uint8_t b) {
+    if (b < 0x80) return 1;
+    if ((b & 0xE0) == 0xC0) return 2;
+    if ((b & 0xF0) == 0xE0) return 3;
+    if ((b & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+static inline int utf8_nonascii_class(const uint8_t* data, size_t len, size_t pos) {
+    uint8_t b0 = data[pos];
+    if (b0 >= 0xC3 && b0 <= 0xC9) return 1; // Latin-extended (Italian/Turkish/French/German)
+    if (b0 >= 0xCC && b0 <= 0xDF) return 2; // Arabic/Persian/Greek/Cyrillic
+    if (b0 == 0xE2 && pos + 2 < len && data[pos + 1] == 0x80 && data[pos + 2] == 0x8C) return 2; // Persian ZWNJ
+    if (b0 >= 0xE4 && b0 <= 0xE9) return 3; // CJK Unified Ideographs
+    return 0; // Atomic symbol/punctuation
+}
+static inline bool prev_is_latin_ext(const uint8_t* data, size_t pos) {
+    if (pos >= 2 && (data[pos - 1] & 0xC0) == 0x80 && data[pos - 2] >= 0xC3 && data[pos - 2] <= 0xC9) return true;
+    return false;
+}
+static std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find(',', i);
+        std::string tok = (j == std::string::npos) ? s.substr(i) : s.substr(i, j - i);
+        if (!tok.empty()) out.push_back(tok);
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return out;
+}
+
 // Classify deterministic ortho type from token bytes alone!
 //   0 = FIXED        (1 mode: {0}) -> bytes 0..255, specials 256..319, code idents, LaTeX, punct, indent, digits
 //   2 = LATIN_FULL   (6 modes)     -> " " + >=2 ASCII lowercase letters/internal single spaces (1..4 words!)
@@ -281,8 +313,8 @@ static bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, Wor
         w = {i, ws, p, has_sp, all_lo, all_up, title};
         return true;
     }
-    // Boundary-pure v3.2: keep \LaTeX macros intact, split camelCase / PascalCase / ACRONYMWord / snake_case into case-pure atoms!
-    if (!has_sp && i > 0 && data[i - 1] == '\\') return false;
+    // Boundary-pure v3.2: keep \LaTeX macros & accented Latin-ext words intact; split camelCase/PascalCase/snake_case cleanly!
+    if (!has_sp && i > 0 && (data[i - 1] == '\\' || prev_is_latin_ext(data, i))) return false;
     if (!has_sp && i > 0 && is_ascii_lo(data[ws]) && is_ascii_alpha(data[i - 1])) return false;
     size_t p = ws + 1;
     bool all_lo = false, all_up = false, title = false;
@@ -300,6 +332,7 @@ static bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t i, Wor
         }
         all_up = true;
     }
+    if (p < len && data[p] >= 128 && utf8_nonascii_class(data, len, p) == 1) return false; // Leave accented Latin-ext words whole!
     w = {i, ws, p, has_sp, all_lo, all_up, title};
     return true;
 }
@@ -341,7 +374,7 @@ static void encode_raw_boundary_pure(
             while (q < b && data[q] == ' ' && q + 1 < b && is_ascii_lo(data[q + 1]) && nw < 24) {
                 size_t r = q + 1;
                 while (r < b && is_ascii_lo(data[r])) r++;
-                if (r < b && (is_ascii_up(data[r]) || is_ascii_digit(data[r]) || data[r] == '_')) break;
+                if (r < b && (is_ascii_up(data[r]) || is_ascii_digit(data[r]) || data[r] == '_' || (data[r] >= 128 && utf8_nonascii_class(data, b, r) == 1))) break;
                 q = r; nw++;
             }
             if (q > p) {
@@ -349,18 +382,31 @@ static void encode_raw_boundary_pure(
                 p = q; continue;
             }
         }
-        // 4. Case-pure alphabetic atom (never glues '_' or mid-word uppercase transitions!)
-        if (is_ascii_alpha(sc0)) {
-            size_t q = s + 1;
-            if (is_ascii_lo(sc0)) {
-                while (q < b && is_ascii_lo(data[q])) q++;
-            } else if (q < b && is_ascii_lo(data[q])) {
-                while (q < b && is_ascii_lo(data[q])) q++;
-            } else {
-                while (q < b && is_ascii_up(data[q])) q++;
-                if ((q - s) >= 3 && q < b && is_ascii_lo(data[q])) {
-                    bool is_plural_s = (data[q] == 's' && (q + 1 >= b || !is_ascii_lo(data[q + 1])));
-                    if (!is_plural_s) q--;
+        // 4. Case-pure alphabetic atom OR Latin-extended accented word (perché, città, Türkiye, Schrödinger)
+        if (is_ascii_alpha(sc0) || (sc0 >= 128 && utf8_nonascii_class(data, b, s) == 1)) {
+            bool has_lat_ext = (sc0 >= 128);
+            size_t q = s;
+            if (!has_lat_ext) {
+                q = s + 1;
+                if (is_ascii_lo(sc0)) {
+                    while (q < b && is_ascii_lo(data[q])) q++;
+                } else if (q < b && is_ascii_lo(data[q])) {
+                    while (q < b && is_ascii_lo(data[q])) q++;
+                } else {
+                    while (q < b && is_ascii_up(data[q])) q++;
+                    if ((q - s) >= 3 && q < b && is_ascii_lo(data[q])) {
+                        bool is_plural_s = (data[q] == 's' && (q + 1 >= b || !is_ascii_lo(data[q + 1])));
+                        if (!is_plural_s) q--;
+                    }
+                }
+                if (q < b && data[q] >= 128 && utf8_nonascii_class(data, b, q) == 1) has_lat_ext = true;
+            }
+            if (has_lat_ext) {
+                q = s;
+                while (q < b) {
+                    if (is_ascii_alpha(data[q])) { q++; continue; }
+                    if (data[q] >= 128 && utf8_nonascii_class(data, b, q) == 1) { q = std::min(b, q + utf8_cp_len(data[q])); continue; }
+                    break;
                 }
             }
             emit_span(p, q);
@@ -405,13 +451,26 @@ static void encode_raw_boundary_pure(
                 }
             }
         }
-        // 8. Single UTF-8 codepoint (2..4 bytes, with optional leading space!)
+        // 8. Script-aware UTF-8 (Arabic/Persian word, CJK run, or atomic 1-codepoint symbol/punct!)
         if (sc0 >= 128) {
-            size_t cp_len = 1;
-            if ((sc0 & 0xE0) == 0xC0) cp_len = 2;
-            else if ((sc0 & 0xF0) == 0xE0) cp_len = 3;
-            else if ((sc0 & 0xF8) == 0xF0) cp_len = 4;
-            size_t q = std::min(b, s + cp_len);
+            int cls = utf8_nonascii_class(data, b, s);
+            if (cls == 2) {
+                size_t q = s;
+                while (q < b && data[q] >= 128 && utf8_nonascii_class(data, b, q) == 2 && (q - s) < 48) {
+                    q = std::min(b, q + utf8_cp_len(data[q]));
+                }
+                emit_span(p, q);
+                p = q; continue;
+            } else if (cls == 3) {
+                size_t q = s; int nc = 0;
+                while (q < b && data[q] >= 128 && utf8_nonascii_class(data, b, q) == 3 && nc < 32) {
+                    q = std::min(b, q + utf8_cp_len(data[q]));
+                    nc++;
+                }
+                emit_span(p, q);
+                p = q; continue;
+            }
+            size_t q = std::min(b, s + utf8_cp_len(sc0));
             emit_span(p, q);
             p = q; continue;
         }
@@ -536,15 +595,22 @@ static void encode_sci_factorized(
 
 int main(int argc, char** argv) {
     if (argc < 4) {
-        std::cerr << "Usage: build_sci_orthofactor <out_dir> <win_dir> <target_V> [--boundary-pure]\n";
+        std::cerr << "Usage: build_sci_orthofactor <out_dir> <win_dir> <target_V> [--boundary-pure] [--domains d0,d1,...]\n";
         return 1;
     }
     auto t0 = std::chrono::steady_clock::now();
     std::string dir = argv[1];
     std::string win_dir = argv[2];
     uint32_t target_V = (uint32_t)std::stoul(argv[3]);
-    bool boundary_pure = (argc >= 5 && std::string(argv[4]) == "--boundary-pure");
-    std::cout << "[CONFIG] dir=" << dir << " target_V=" << target_V << " boundary_pure=" << (boundary_pure ? "ON" : "OFF") << "\n" << std::flush;
+    bool boundary_pure = false;
+    std::vector<std::string> dom_names = {"math", "arxiv", "code", "reasoning", "english"};
+    for (int ai = 4; ai < argc; ++ai) {
+        std::string arg = argv[ai];
+        if (arg == "--boundary-pure") boundary_pure = true;
+        else if (arg == "--domains" && ai + 1 < argc) dom_names = split_csv(argv[++ai]);
+    }
+    std::cout << "[CONFIG] dir=" << dir << " target_V=" << target_V << " boundary_pure=" << (boundary_pure ? "ON" : "OFF")
+              << " domains=" << dom_names.size() << "\n" << std::flush;
 
     // Load raw bre-pair candidates, inject 0..255 bytes + 256..319 special tokens, strip newlines & multi-digit numbers!
     auto raw_cands = load_brt(dir + "/candidates.brt");
@@ -646,15 +712,17 @@ int main(int argc, char** argv) {
     auto tr_docs = group_windows_to_docs(tr_lens, tr_langs);
     auto tr_raw = load_vec<uint8_t>(win_dir + "/train_windows.bin");
 
-    // Balanced 5-domain 200 MB EM panel (40 MB x 5 domains: math, arxiv, code, reasoning, english!)
+    // Balanced N-domain 200 MB EM panel (equal bytes per domain/language!)
+    const size_t n_dom = std::max<size_t>(1, dom_names.size());
     std::vector<uint32_t> panel_docs;
-    uint64_t lb[5] = {}; const uint64_t CAP = 40ULL * 1024ULL * 1024ULL;
+    std::vector<uint64_t> lb(n_dom, 0);
+    const uint64_t CAP = (200ULL * 1024ULL * 1024ULL) / (uint64_t)n_dom;
     for (size_t stride = 0; stride < 7; ++stride)
         for (size_t di = stride; di < tr_docs.size(); di += 7) {
             uint8_t lg = tr_docs[di].lang;
-            if (lg < 5 && lb[lg] < CAP) { panel_docs.push_back((uint32_t)di); lb[lg] += tr_docs[di].byte_len; }
+            if (lg < n_dom && lb[lg] < CAP) { panel_docs.push_back((uint32_t)di); lb[lg] += tr_docs[di].byte_len; }
         }
-    uint64_t panel_raw_tot = 0; for (int k = 0; k < 5; ++k) panel_raw_tot += lb[k];
+    uint64_t panel_raw_tot = 0; for (size_t k = 0; k < n_dom; ++k) panel_raw_tot += lb[k];
 
     std::vector<float> cost(toks.size(), 15.0f);
     for (size_t v = 0; v < 256; ++v) cost[v] = 16.5f;
@@ -750,7 +818,8 @@ int main(int argc, char** argv) {
         std::vector<uint32_t> dev_ids; std::vector<uint8_t> dev_modes, dev_sb, dev_dlang;
         std::vector<uint64_t> dev_doffs = {0};
         Scratch sc; std::vector<uint32_t> ids; std::vector<uint8_t> modes, dec;
-        uint64_t l_toks[5] = {}, l_bytes[5] = {}, mode_hist[6] = {};
+        std::vector<uint64_t> l_toks(n_dom, 0), l_bytes(n_dom, 0);
+        uint64_t mode_hist[6] = {};
         for (size_t di = 0; di < dev_docs.size(); ++di) {
             const auto& d = dev_docs[di];
             encode_sci_factorized(dev_raw.data() + d.byte_off, d.byte_len, trie, cost, otypes, toks, ids, modes, sc, boundary_pure);
@@ -772,18 +841,17 @@ int main(int argc, char** argv) {
             }
             dev_doffs.push_back(dev_ids.size());
             dev_dlang.push_back(d.lang);
-            if (d.lang < 5) { l_toks[d.lang] += L; l_bytes[d.lang] += d.byte_len; }
+            if (d.lang < n_dom) { l_toks[d.lang] += L; l_bytes[d.lang] += d.byte_len; }
         }
         save_vec(dir + "/dev_sym_id.u32", dev_ids);
         save_vec(dir + "/dev_sym_mode.u8", dev_modes);
         save_vec(dir + "/dev_sym_bytes.u8", dev_sb);
         save_vec(dir + "/dev_doc_sym_offs.u64", dev_doffs);
         save_vec(dir + "/dev_doc_lang.u8", dev_dlang);
-        static const char* LN[5] = {"math", "arxiv", "code", "reasoning", "english"};
         std::cout << "[DEV-SCI-100%-EXACT] " << dev_tot_bytes << " raw bytes exact match! toks=" << dev_ids.size()
                   << " raw_B/tok=" << ((double)dev_tot_bytes / (double)dev_ids.size()) << "\n";
-        for (int k = 0; k < 5; ++k)
-            if (l_toks[k] > 0) std::cout << "  " << LN[k] << ": raw_B/tok=" << ((double)l_bytes[k] / (double)l_toks[k]) << "\n";
+        for (size_t k = 0; k < n_dom; ++k)
+            if (l_toks[k] > 0) std::cout << "  " << dom_names[k] << ": raw_B/tok=" << ((double)l_bytes[k] / (double)l_toks[k]) << "\n";
         std::cout << "  dev_modes: m0=" << mode_hist[0] << " m1(Title)=" << mode_hist[1] << " m2(NoSp)=" << mode_hist[2]
                   << " m3(NoSpTitle)=" << mode_hist[3] << " m4(ALLCAPS)=" << mode_hist[4] << " m5(NoSpCAPS)=" << mode_hist[5] << "\n" << std::flush;
     }

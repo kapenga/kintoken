@@ -32,6 +32,37 @@ static inline bool is_ascii_lo(uint8_t c) { return c >= 'a' && c <= 'z'; }
 static inline bool is_ascii_alpha(uint8_t c) { return is_ascii_up(c) || is_ascii_lo(c); }
 static inline bool is_ascii_digit(uint8_t c) { return c >= '0' && c <= '9'; }
 
+static inline size_t utf8_cp_len(uint8_t b) {
+    if (b < 0x80) return 1;
+    if ((b & 0xE0) == 0xC0) return 2;
+    if ((b & 0xF0) == 0xE0) return 3;
+    if ((b & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+static inline int utf8_nonascii_class(const uint8_t* data, size_t len, size_t pos) {
+    uint8_t b0 = data[pos];
+    if (b0 >= 0xC3 && b0 <= 0xC9) return 1;
+    if (b0 >= 0xCC && b0 <= 0xDF) return 2;
+    if (b0 == 0xE2 && pos + 2 < len && data[pos + 1] == 0x80 && data[pos + 2] == 0x8C) return 2;
+    if (b0 >= 0xE4 && b0 <= 0xE9) return 3;
+    return 0;
+}
+static inline bool prev_is_latin_ext(const uint8_t* data, size_t pos) {
+    return (pos >= 2 && (data[pos - 1] & 0xC0) == 0x80 && data[pos - 2] >= 0xC3 && data[pos - 2] <= 0xC9);
+}
+static std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find(',', i);
+        std::string tok = (j == std::string::npos) ? s.substr(i) : s.substr(i, j - i);
+        if (!tok.empty()) out.push_back(tok);
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return out;
+}
+
 struct Token { std::vector<uint8_t> bytes; uint8_t flags = 0; };
 
 static std::vector<Token> load_brt(const std::string& path) {
@@ -157,7 +188,7 @@ static inline bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t
         w = {i, ws, p, has_sp, all_lo, all_up, title};
         return true;
     }
-    if (!has_sp && i > 0 && data[i - 1] == '\\') return false;
+    if (!has_sp && i > 0 && (data[i - 1] == '\\' || prev_is_latin_ext(data, i))) return false;
     if (!has_sp && i > 0 && is_ascii_lo(data[ws]) && is_ascii_alpha(data[i - 1])) return false;
     size_t p = ws + 1;
     bool all_lo = false, all_up = false, title = false;
@@ -175,6 +206,7 @@ static inline bool scan_clean_ascii_word(const uint8_t* data, size_t len, size_t
         }
         all_up = true;
     }
+    if (p < len && data[p] >= 128 && utf8_nonascii_class(data, len, p) == 1) return false;
     w = {i, ws, p, has_sp, all_lo, all_up, title};
     return true;
 }
@@ -204,22 +236,35 @@ static void encode_raw_boundary_pure_ids(
             size_t q = p; int nw = 0;
             while (q < b && data[q] == ' ' && q + 1 < b && is_ascii_lo(data[q + 1]) && nw < 24) {
                 size_t r = q + 1; while (r < b && is_ascii_lo(data[r])) r++;
-                if (r < b && (is_ascii_up(data[r]) || is_ascii_digit(data[r]) || data[r] == '_')) break;
+                if (r < b && (is_ascii_up(data[r]) || is_ascii_digit(data[r]) || data[r] == '_' || (data[r] >= 128 && utf8_nonascii_class(data, b, r) == 1))) break;
                 q = r; nw++;
             }
             if (q > p) { emit_span(p, q); p = q; continue; }
         }
-        if (is_ascii_alpha(sc0)) {
-            size_t q = s + 1;
-            if (is_ascii_lo(sc0)) {
-                while (q < b && is_ascii_lo(data[q])) q++;
-            } else if (q < b && is_ascii_lo(data[q])) {
-                while (q < b && is_ascii_lo(data[q])) q++;
-            } else {
-                while (q < b && is_ascii_up(data[q])) q++;
-                if ((q - s) >= 3 && q < b && is_ascii_lo(data[q])) {
-                    bool is_plural_s = (data[q] == 's' && (q + 1 >= b || !is_ascii_lo(data[q + 1])));
-                    if (!is_plural_s) q--;
+        if (is_ascii_alpha(sc0) || (sc0 >= 128 && utf8_nonascii_class(data, b, s) == 1)) {
+            bool has_lat_ext = (sc0 >= 128);
+            size_t q = s;
+            if (!has_lat_ext) {
+                q = s + 1;
+                if (is_ascii_lo(sc0)) {
+                    while (q < b && is_ascii_lo(data[q])) q++;
+                } else if (q < b && is_ascii_lo(data[q])) {
+                    while (q < b && is_ascii_lo(data[q])) q++;
+                } else {
+                    while (q < b && is_ascii_up(data[q])) q++;
+                    if ((q - s) >= 3 && q < b && is_ascii_lo(data[q])) {
+                        bool is_plural_s = (data[q] == 's' && (q + 1 >= b || !is_ascii_lo(data[q + 1])));
+                        if (!is_plural_s) q--;
+                    }
+                }
+                if (q < b && data[q] >= 128 && utf8_nonascii_class(data, b, q) == 1) has_lat_ext = true;
+            }
+            if (has_lat_ext) {
+                q = s;
+                while (q < b) {
+                    if (is_ascii_alpha(data[q])) { q++; continue; }
+                    if (data[q] >= 128 && utf8_nonascii_class(data, b, q) == 1) { q = std::min(b, q + utf8_cp_len(data[q])); continue; }
+                    break;
                 }
             }
             emit_span(p, q); p = q; continue;
@@ -252,11 +297,22 @@ static void encode_raw_boundary_pure_ids(
             }
         }
         if (sc0 >= 128) {
-            size_t cp_len = 1;
-            if ((sc0 & 0xE0) == 0xC0) cp_len = 2;
-            else if ((sc0 & 0xF0) == 0xE0) cp_len = 3;
-            else if ((sc0 & 0xF8) == 0xF0) cp_len = 4;
-            size_t q = std::min(b, s + cp_len);
+            int cls = utf8_nonascii_class(data, b, s);
+            if (cls == 2) {
+                size_t q = s;
+                while (q < b && data[q] >= 128 && utf8_nonascii_class(data, b, q) == 2 && (q - s) < 48) {
+                    q = std::min(b, q + utf8_cp_len(data[q]));
+                }
+                emit_span(p, q); p = q; continue;
+            } else if (cls == 3) {
+                size_t q = s; int nc = 0;
+                while (q < b && data[q] >= 128 && utf8_nonascii_class(data, b, q) == 3 && nc < 32) {
+                    q = std::min(b, q + utf8_cp_len(data[q]));
+                    nc++;
+                }
+                emit_span(p, q); p = q; continue;
+            }
+            size_t q = std::min(b, s + utf8_cp_len(sc0));
             emit_span(p, q); p = q; continue;
         }
         size_t q = s + 1;
@@ -376,21 +432,28 @@ struct CompactMap {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "Usage: build_sci_cooc_64gb <tok_dir> <sci_64gb_lang_dir> [dump_gb_per_domain=2.0] [prefix=cooc64g] [max_gb_per_dom=999] [--boundary-pure]\n";
+        std::cerr << "Usage: build_sci_cooc_64gb <tok_dir> <lang_dir> [dump_gb_per_domain=2.0] [prefix=cooc64g] [max_gb_per_dom=999] [--boundary-pure] [--domains d0,d1,...]\n";
         return 1;
     }
     std::string dir = argv[1];
     std::string lang_root = argv[2];
-    double dump_gb_dom = (argc >= 4) ? std::atof(argv[3]) : 2.0;
-    std::string prefix = (argc >= 5) ? argv[4] : "cooc64g";
+    double dump_gb_dom = (argc >= 4 && argv[3][0] != '-') ? std::atof(argv[3]) : 2.0;
+    std::string prefix = (argc >= 5 && argv[4][0] != '-') ? argv[4] : "cooc64g";
     double max_gb_dom = (argc >= 6 && argv[5][0] != '-') ? std::atof(argv[5]) : 999.0;
     bool boundary_pure = false;
-    for (int ai = 3; ai < argc; ++ai) if (std::string(argv[ai]) == "--boundary-pure") boundary_pure = true;
+    std::vector<std::string> domains = {"math", "arxiv", "code", "reasoning", "english"};
+    for (int ai = 3; ai < argc; ++ai) {
+        std::string arg = argv[ai];
+        if (arg == "--boundary-pure") boundary_pure = true;
+        else if (arg == "--domains" && ai + 1 < argc) domains = split_csv(argv[++ai]);
+    }
+    const size_t n_dom = std::max<size_t>(1, domains.size());
 
     auto t0 = std::chrono::steady_clock::now();
     int n_threads = omp_get_max_threads();
-    std::cout << "[SCI-COOC-64GB] threads=" << n_threads << " dir=" << dir << " dump_gb_dom=" << dump_gb_dom
-              << " max_gb_dom=" << max_gb_dom << " boundary_pure=" << (boundary_pure ? "ON" : "OFF") << "\n" << std::flush;
+    std::cout << "[SCI-COOC-64GB] threads=" << n_threads << " dir=" << dir << " domains=" << n_dom
+              << " dump_gb_dom=" << dump_gb_dom << " max_gb_dom=" << max_gb_dom
+              << " boundary_pure=" << (boundary_pure ? "ON" : "OFF") << "\n" << std::flush;
 
     auto toks = load_brt(dir + "/vocab.brt");
     auto cost = load_vec<float>(dir + "/unigram_cost.f32");
@@ -398,7 +461,7 @@ int main(int argc, char** argv) {
     const uint32_t V = (uint32_t)toks.size();
     FastTrie trie; trie.build(toks);
 
-    // 1. Build 5-domain-balanced K_ANC = 8,192 anchors from train3gb_toks.u32 + train3gb_doc_lang.u8
+    // 1. Build N-domain-balanced K_ANC = 8,192 anchors from train3gb_toks.u32 + train3gb_doc_lang.u8
     const uint32_t K_ANC = 8192;
     const uint32_t N_COLS = 4 * K_ANC; // 32,768 (exact uint16_t)
     std::vector<int32_t> anc_id(V, -1);
@@ -406,33 +469,33 @@ int main(int argc, char** argv) {
         auto tr_toks = load_vec<uint32_t>(dir + "/train3gb_toks.u32");
         auto tr_doffs = load_vec<uint64_t>(dir + "/train3gb_doc_offs.u64");
         auto tr_dlang = load_vec<uint8_t>(dir + "/train3gb_doc_lang.u8");
-        std::vector<std::vector<uint64_t>> lf(5, std::vector<uint64_t>(V, 0));
+        std::vector<std::vector<uint64_t>> lf(n_dom, std::vector<uint64_t>(V, 0));
         for (size_t di = 0; di < tr_dlang.size(); ++di) {
-            uint8_t lg = tr_dlang[di]; if (lg >= 5) continue;
+            uint8_t lg = tr_dlang[di]; if (lg >= n_dom) continue;
             uint64_t s0 = tr_doffs[di], s1 = tr_doffs[di + 1];
             auto& f_lg = lf[lg];
             for (uint64_t p = s0; p < s1; ++p) f_lg[tr_toks[p]]++;
         }
-        std::vector<std::vector<uint32_t>> l_ord(5);
-        for (int lg = 0; lg < 5; ++lg) {
+        std::vector<std::vector<uint32_t>> l_ord(n_dom);
+        uint32_t k_top = std::min<uint32_t>(V, 4096u);
+        for (size_t lg = 0; lg < n_dom; ++lg) {
             l_ord[lg].resize(V); std::iota(l_ord[lg].begin(), l_ord[lg].end(), 0);
-            uint32_t k_top = std::min<uint32_t>(V, 4096u);
             std::partial_sort(l_ord[lg].begin(), l_ord[lg].begin() + k_top, l_ord[lg].end(),
                               [&](uint32_t a, uint32_t b) { return lf[lg][a] > lf[lg][b]; });
         }
-        size_t ptr[5] = {}; uint32_t n_anc = 0;
+        std::vector<size_t> ptr(n_dom, 0); uint32_t n_anc = 0;
         while (n_anc < K_ANC) {
             bool prog = false;
-            for (int lg = 0; lg < 5 && n_anc < K_ANC; ++lg) {
-                while (ptr[lg] < 4096 && anc_id[l_ord[lg][ptr[lg]]] >= 0) ptr[lg]++;
-                if (ptr[lg] < 4096) { anc_id[l_ord[lg][ptr[lg]++]] = (int32_t)(n_anc++); prog = true; }
+            for (size_t lg = 0; lg < n_dom && n_anc < K_ANC; ++lg) {
+                while (ptr[lg] < k_top && anc_id[l_ord[lg][ptr[lg]]] >= 0) ptr[lg]++;
+                if (ptr[lg] < k_top) { anc_id[l_ord[lg][ptr[lg]++]] = (int32_t)(n_anc++); prog = true; }
             }
             if (!prog) break;
         }
         std::cout << "[ANCHORS] K_ANC=" << n_anc << " N_COLS=" << N_COLS << " V=" << V << "\n" << std::flush;
     }
 
-    // 2. Sharded streaming co-occurrence across all 5 STEM domains (64.0 GB!)
+    // 2. Sharded streaming co-occurrence across all N domains/languages!
     const int N_SHARDS = 32;
     std::vector<CompactMap> rows(V);
     std::vector<uint64_t> freq64(V, 0);
@@ -445,13 +508,12 @@ int main(int argc, char** argv) {
     }
     uint64_t dump_toks_tot = 0;
 
-    static const char* DOMAINS[5] = {"math", "arxiv", "code", "reasoning", "english"};
     const size_t CHUNK_BYTES = 128ULL * 1024ULL * 1024ULL; // 128 MB blocks
     std::vector<uint8_t> raw_buf(CHUNK_BYTES);
     uint64_t tot_bytes = 0, tot_toks = 0;
 
-    for (int d_idx = 0; d_idx < 5; ++d_idx) {
-        std::string path = lang_root + "/" + DOMAINS[d_idx] + "/train/text.txt";
+    for (size_t d_idx = 0; d_idx < n_dom; ++d_idx) {
+        std::string path = lang_root + "/" + domains[d_idx] + "/train/text.txt";
         std::ifstream fin(path, std::ios::binary);
         if (!fin) { std::cerr << "[WARN] Missing " << path << "\n"; continue; }
         uint64_t dom_bytes = 0;
@@ -547,7 +609,7 @@ int main(int argc, char** argv) {
             dom_bytes += got; tot_bytes += got; tot_toks += chunk_toks;
         }
         double el_d = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
-        std::cout << "  [" << DOMAINS[d_idx] << "] " << std::fixed << std::setprecision(2)
+        std::cout << "  [" << domains[d_idx] << "] " << std::fixed << std::setprecision(2)
                   << (dom_bytes / 1e9) << " GB done in " << el_d << "s (" << (dom_bytes / 1e6 / std::max(el_d, 1e-3))
                   << " MB/s) | cum_GB=" << (tot_bytes / 1e9) << "\n" << std::flush;
     }

@@ -51,11 +51,28 @@ KinToken is the companion language-modeling project to **Bre-Pair** (*Batched Re
 
 While we build our canonical `131K` token set with `Bre-Pair`, KinToken's grouping and I/O architecture is vocabulary-agnostic and can wrap any large clean token set.
 
-> **Tokenizer Design Manifesto:** See **[docs/TOKENIZER_PRINCIPLES.md](docs/TOKENIZER_PRINCIPLES.md)** for **The 3 Pillars of KinToken Tokenization** (*1. Parsing Stability*, *2. Structural & Semantic Boundary Alignment*, *3. Uniform Information Density & Balanced Support*) and our automated Suffix-Array Stability release gates (`scripts/eval_suffix_stability.py`).
+> **Latest Milestone (`KinToken v3.2`, `128K → 8K`):** **`0.97774 bpb`** on `1.00 GB` 5-domain STEM — sweeping **`In-Domain 32K BPE` (`0.99767 bpb`)** on **5/5 domains** by **`-0.01993 bpb`** with **4× smaller softmax (`8,192` vs `32,768`)**, **21% fewer active parameters (`87.7M` vs `111.0M`)**, **`1.7 GB` less VRAM**, and **33 min faster training**!
+> - **Full Why, How & Benchmarks:** **[docs/KINTOKEN_V32_REPORT.md](docs/KINTOKEN_V32_REPORT.md)**
+> - **Tokenizer Design Manifesto (3 Pillars):** **[docs/TOKENIZER_PRINCIPLES.md](docs/TOKENIZER_PRINCIPLES.md)**
+> - **Reproducible One-Command Pipeline (`128K → 8K` on any corpus):** **[scripts/build_kintoken_v32.py](scripts/build_kintoken_v32.py)** & **[docs/TOKENIZER_BUILD_PLAYBOOK.md](docs/TOKENIZER_BUILD_PLAYBOOK.md)**
 
 ---
 
-## Apples-to-Apples Benchmark (`toksuite_pretraining_data`, 5 Languages)
+## Apples-to-Apples STEM Showdown (`1.00 GB`, 5 Domains, Exact `10.00 MB` Lossless Dev)
+
+Identical 12-layer MoE + Muon + Engram v3 + Super-MTP-2 + InDocCopy backbone (`d=640, L=12, H=10, E=8/K=2`, `seed=42`, CPU `fp32` zero-leak `≤ 1.91e-6`, `100.000%` lossless byte-exact roundtrip):
+
+| Model | Active Params | Softmax `C` | VRAM / Time | `375 MB` | `750 MB` | **`1.00 GB`** | `math` | `arxiv` | `code` | `reasoning` | `english` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`KinToken v3.2 (128K→8K)`** | **`87.7M`** | **`8,192`** | **`9.04G / 261m`** | **`1.09645`** | **`1.00318`** | **`0.97774`** | **`0.9418`** | **`0.9717`** | **`1.1072`** | **`0.7574`** | **`1.1106`** |
+| `In-Domain 32K BPE` | `111.0M` | `32,768` | `10.7G / 294m` | `1.13297` | `1.02561` | `0.99767` | `0.9604` | `0.9887` | `1.1353` | `0.7667` | `1.1373` |
+| `KinToken v3.1 (128K→16K)` | `98.2M` | `16,384` | `9.68G / 274m` | `1.13337` | `1.04128` | `1.01502` | `0.9643` | `1.0017` | `1.1899` | `0.7941` | `1.1250` |
+| `KinToken v3.1 (128K→8K)` | `87.7M` | `8,192` | `9.04G / 262m` | `1.13287` | `1.04304` | `1.01709` | `0.9657` | `1.0042` | `1.1909` | `0.7954` | `1.1293` |
+| `KinToken v1 (448K→64K)` | `184.4M` | `65,536` | `11.0G / 341m` | `1.17068` | `1.06896` | `1.04376` | `1.0026` | `1.0510` | `1.1677` | `0.8437` | `1.1538` |
+
+---
+
+## Apples-to-Apples Multilingual Benchmark (`toksuite_pretraining_data`, 5 Languages)
 
 Evaluated on an exact **`10,003,047`-byte** 5-language held-out split (`fw_edu` English, `ita_Latn` Italian, `tur_Latn` Turkish, `fas_Arab` Persian, `cmn_Hani` Chinese) derived from public `toksuite/toksuite_pretraining_data`, with **zero external retrieval**, **100.000% byte-exact lossless roundtrip**, and automated pre-step-1 CPU `fp32` zero-leak & probability-normalization checks.
 

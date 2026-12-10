@@ -45,6 +45,40 @@ static inline bool is_alpha(uint8_t c) { return is_up(c) || is_lo(c); }
 static inline bool is_digit(uint8_t c) { return c >= '0' && c <= '9'; }
 static inline uint8_t to_lo(uint8_t c) { return is_up(c) ? (uint8_t)(c + 32) : c; }
 
+static inline size_t utf8_cp_len(uint8_t b) {
+    if (b < 0x80) return 1;
+    if ((b & 0xE0) == 0xC0) return 2;
+    if ((b & 0xF0) == 0xE0) return 3;
+    if ((b & 0xF8) == 0xF0) return 4;
+    return 1;
+}
+// Universal UTF-8 script classes for non-ASCII lead bytes:
+//   1 = Latin-ext (0xC3..0xC9: Italian/Turkish/French/German accented letters)
+//   2 = Arabic/Persian/Greek/Cyrillic (0xCC..0xDF + Persian ZWNJ E2 80 8C)
+//   3 = CJK Unified Ideographs (0xE4..0xE9)
+//   0 = Symbols / Punctuation / Emoji (atomic 1-codepoint symbol)
+static inline int utf8_nonascii_class(const uint8_t* data, size_t len, size_t pos) {
+    uint8_t b0 = data[pos];
+    if (b0 >= 0xC3 && b0 <= 0xC9) return 1;
+    if (b0 >= 0xCC && b0 <= 0xDF) return 2;
+    if (b0 == 0xE2 && pos + 2 < len && data[pos + 1] == 0x80 && data[pos + 2] == 0x8C) return 2;
+    if (b0 >= 0xE4 && b0 <= 0xE9) return 3;
+    return 0;
+}
+
+static std::vector<std::string> split_csv(const std::string& s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t j = s.find(',', i);
+        std::string tok = (j == std::string::npos) ? s.substr(i) : s.substr(i, j - i);
+        if (!tok.empty()) out.push_back(tok);
+        if (j == std::string::npos) break;
+        i = j + 1;
+    }
+    return out;
+}
+
 static inline int popcount8(uint8_t x) {
     int c = 0; while (x) { c += (x & 1); x >>= 1; } return c;
 }
@@ -135,21 +169,29 @@ static void load_clean_brepair_subwords(const std::string& brt_path, std::unorde
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "Usage: discover_sci_candidates_15gb <lang_root> <out_brt> [gb_per_dom=3.0] [seed_subword_brt=none]\n";
+        std::cerr << "Usage: discover_sci_candidates_15gb <lang_root> <out_brt> [gb_per_dom=3.0] [seed_subword_brt=none] [--domains d0,d1,...] [--min-comp-ndom N]\n";
         return 1;
     }
     std::string lang_root = argv[1];
     std::string out_brt = argv[2];
-    double gb_per_dom = (argc >= 4) ? std::atof(argv[3]) : 3.0;
-    std::string seed_brt = (argc >= 5) ? argv[4] : "";
+    double gb_per_dom = (argc >= 4 && argv[3][0] != '-') ? std::atof(argv[3]) : 3.0;
+    std::string seed_brt = (argc >= 5 && argv[4][0] != '-') ? argv[4] : "";
+    std::vector<std::string> domains = {"math", "arxiv", "code", "reasoning", "english"};
+    int min_comp_ndom = 2;
+    for (int ai = 3; ai < argc; ++ai) {
+        std::string arg = argv[ai];
+        if (arg == "--domains" && ai + 1 < argc) domains = split_csv(argv[++ai]);
+        else if (arg == "--min-comp-ndom" && ai + 1 < argc) min_comp_ndom = std::max(1, std::atoi(argv[++ai]));
+    }
 
     auto t0 = std::chrono::steady_clock::now();
     int n_threads = omp_get_max_threads();
     const auto& STOP = get_stopwords();
     const auto& LINK = get_mid_linkers();
 
-    std::cout << "[DISCOVER-15GB] threads=" << n_threads << " gb_per_dom=" << gb_per_dom
-              << " total_GB=" << (gb_per_dom * 5.0) << "\n" << std::flush;
+    std::cout << "[DISCOVER-15GB] threads=" << n_threads << " domains=" << domains.size()
+              << " gb_per_dom=" << gb_per_dom << " total_GB=" << (gb_per_dom * (double)domains.size())
+              << " min_comp_ndom=" << min_comp_ndom << "\n" << std::flush;
 
     std::unordered_map<std::string, Stat> atom_map;
     std::unordered_map<std::string, uint64_t> word_uni;
@@ -162,18 +204,17 @@ int main(int argc, char** argv) {
     comp3_map.reserve(2000000);
     comp4_map.reserve(1000000);
 
-    static const char* DOMAINS[5] = {"math", "arxiv", "code", "reasoning", "english"};
     const size_t BLOCK_BYTES = 64ULL * 1024ULL * 1024ULL; // 64 MB blocks
     std::vector<uint8_t> buf(BLOCK_BYTES);
     uint64_t tot_words = 0;
 
-    for (int d_idx = 0; d_idx < 5; ++d_idx) {
-        std::string path = lang_root + "/" + DOMAINS[d_idx] + "/train/text.txt";
+    for (size_t d_idx = 0; d_idx < domains.size(); ++d_idx) {
+        std::string path = lang_root + "/" + domains[d_idx] + "/train/text.txt";
         std::ifstream fin(path, std::ios::binary);
         if (!fin) { std::cerr << "[WARN] Missing " << path << "\n"; continue; }
         uint64_t dom_cap = (uint64_t)(gb_per_dom * 1e9);
         uint64_t dom_read = 0;
-        uint8_t dbit = (uint8_t)(1u << d_idx);
+        uint8_t dbit = (uint8_t)(1u << (d_idx & 7));
         auto td0 = std::chrono::steady_clock::now();
 
         while (fin && dom_read < dom_cap) {
@@ -273,21 +314,41 @@ int main(int argc, char** argv) {
                             if (q - p >= 2 && q - p <= 30) la[std::string((const char*)buf.data() + p, q - p)]++;
                             p = q; continue;
                         }
-                        // 3. Case-pure word / camelCase / PascalCase / snake_case atom (exact match with v3.2 ortho_factor!)
-                        if (is_alpha(sc0)) {
-                            size_t q = s + 1;
-                            if (is_lo(sc0)) {
-                                while (q < end && is_lo(buf[q])) q++;
-                            } else if (q < end && is_lo(buf[q])) {
-                                // TitleCase: [A-Z][a-z]+
-                                while (q < end && is_lo(buf[q])) q++;
-                            } else {
-                                // ALLCAPS run: [A-Z]+ (split acronym before TitleCase word like XMLHttpRequest, keep APIs/URLs/PRs intact!)
-                                while (q < end && is_up(buf[q])) q++;
-                                if ((q - s) >= 3 && q < end && is_lo(buf[q])) {
-                                    bool is_plural_s = (buf[q] == 's' && (q + 1 >= end || !is_lo(buf[q + 1])));
-                                    if (!is_plural_s) q--;
+                        // 3. Case-pure ASCII word OR Latin-extended word (perché, città, Türkiye, Schrödinger)
+                        if (is_alpha(sc0) || (sc0 >= 128 && utf8_nonascii_class(buf.data(), end, s) == 1)) {
+                            // Check if word contains any Latin-ext non-ASCII letters (e.g. città, çok, Schrödinger)
+                            bool has_lat_ext = (sc0 >= 128);
+                            size_t q = s;
+                            if (!has_lat_ext) {
+                                q = s + 1;
+                                if (is_lo(sc0)) {
+                                    while (q < end && is_lo(buf[q])) q++;
+                                } else if (q < end && is_lo(buf[q])) {
+                                    while (q < end && is_lo(buf[q])) q++;
+                                } else {
+                                    while (q < end && is_up(buf[q])) q++;
+                                    if ((q - s) >= 3 && q < end && is_lo(buf[q])) {
+                                        bool is_plural_s = (buf[q] == 's' && (q + 1 >= end || !is_lo(buf[q + 1])));
+                                        if (!is_plural_s) q--;
+                                    }
                                 }
+                                if (q < end && buf[q] >= 128 && utf8_nonascii_class(buf.data(), end, q) == 1) has_lat_ext = true;
+                            }
+                            if (has_lat_ext) {
+                                flush_clause();
+                                q = s;
+                                while (q < end) {
+                                    if (is_alpha(buf[q])) { q++; continue; }
+                                    if (buf[q] >= 128 && utf8_nonascii_class(buf.data(), end, q) == 1) {
+                                        q = std::min(end, q + utf8_cp_len(buf[q])); continue;
+                                    }
+                                    break;
+                                }
+                                if (q - p >= 2 && q - p <= 28) {
+                                    la[std::string((const char*)buf.data() + p, q - p)]++;
+                                    if (has_sp && q - s >= 2) la[std::string((const char*)buf.data() + s, q - s)]++;
+                                }
+                                p = q; continue;
                             }
                             size_t wlen = q - s;
                             bool mid_ident = (q < end && (is_alpha(buf[q]) || is_digit(buf[q]) || buf[q] == '_'))
@@ -334,12 +395,44 @@ int main(int argc, char** argv) {
                             p = q; continue;
                         }
                         if (sc0 >= 128) {
-                            // Capture clean single UTF-8 codepoints (2-4 bytes, with optional leading space) AND short UTF-8 runs!
-                            size_t cp_len = 1;
-                            if ((sc0 & 0xE0) == 0xC0) cp_len = 2;
-                            else if ((sc0 & 0xF0) == 0xE0) cp_len = 3;
-                            else if ((sc0 & 0xF8) == 0xF0) cp_len = 4;
-                            size_t cp_end = std::min(end, s + cp_len);
+                            int cls = utf8_nonascii_class(buf.data(), end, s);
+                            if (cls == 2) {
+                                // Arabic / Persian / Cyrillic / Greek contiguous word (with optional leading space!)
+                                size_t q = s;
+                                while (q < end && buf[q] >= 128 && utf8_nonascii_class(buf.data(), end, q) == 2 && (q - s) < 30) {
+                                    q = std::min(end, q + utf8_cp_len(buf[q]));
+                                }
+                                if (q - p >= 2 && q - p <= 32) {
+                                    la[std::string((const char*)buf.data() + p, q - p)]++;
+                                    if (has_sp && q - s >= 2) la[std::string((const char*)buf.data() + s, q - s)]++;
+                                }
+                                p = q; continue;
+                            } else if (cls == 3) {
+                                // CJK Unified Ideographs run -> extract 1-, 2-, 3-, and 4-char CJK words cleanly!
+                                std::vector<size_t> pos_v;
+                                pos_v.push_back(s);
+                                size_t q = s;
+                                while (q < end && buf[q] >= 128 && utf8_nonascii_class(buf.data(), end, q) == 3 && pos_v.size() <= 16) {
+                                    q = std::min(end, q + utf8_cp_len(buf[q]));
+                                    pos_v.push_back(q);
+                                }
+                                size_t nc = pos_v.size() - 1;
+                                for (size_t i0 = 0; i0 < nc; ++i0) {
+                                    for (size_t klen = 1; klen <= 4 && i0 + klen <= nc; ++klen) {
+                                        size_t b0 = pos_v[i0], b1 = pos_v[i0 + klen];
+                                        if (b1 - b0 >= 2 && b1 - b0 <= 16) {
+                                            la[std::string((const char*)buf.data() + b0, b1 - b0)]++;
+                                        }
+                                    }
+                                }
+                                if (has_sp && nc >= 1) {
+                                    size_t b1 = pos_v[1];
+                                    if (b1 - p <= 6) la[std::string((const char*)buf.data() + p, b1 - p)]++;
+                                }
+                                p = q; continue;
+                            }
+                            // Atomic single UTF-8 symbol/punctuation codepoint (— – → ≤ ≥ ≠ ± × ， 。 「 」)
+                            size_t cp_end = std::min(end, s + utf8_cp_len(sc0));
                             if (cp_end - p >= 2 && cp_end - p <= 6) {
                                 la[std::string((const char*)buf.data() + p, cp_end - p)]++;
                                 if (has_sp && cp_end - s >= 2) la[std::string((const char*)buf.data() + s, cp_end - s)]++;
@@ -398,7 +491,7 @@ int main(int argc, char** argv) {
         };
         trim_map(comp2_map, 4); trim_map(comp3_map, 3); trim_map(comp4_map, 3);
         double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
-        std::cout << "  [" << DOMAINS[d_idx] << "] " << std::fixed << std::setprecision(2) << (dom_read / 1e9)
+        std::cout << "  [" << domains[d_idx] << "] " << std::fixed << std::setprecision(2) << (dom_read / 1e9)
                   << " GB in " << dt << "s | atoms=" << atom_map.size()
                   << " c2=" << comp2_map.size() << " c3=" << comp3_map.size() << " c4=" << comp4_map.size() << "\n" << std::flush;
     }
@@ -414,6 +507,37 @@ int main(int argc, char** argv) {
         if (kv.second.cnt >= 15 && kv.second.chunks >= 3) {
             if (final_set.insert(kv.first).second) n_atoms++;
         }
+    }
+
+    // 1b. Native zero-dependency morphological subword harvesting (for OOV & agglutinative languages like Turkish/Italian/German!)
+    // Extracts productive 2..6-char lowercase suffixes/prefixes appearing across >= 25 distinct words in word_uni!
+    {
+        std::unordered_map<std::string, uint32_t> sub_types;
+        sub_types.reserve(200000);
+        for (const auto& kv : word_uni) {
+            if (kv.second < 20) continue;
+            const std::string& w = kv.first;
+            size_t L = w.size();
+            if (L < 5 || L > 24) continue;
+            for (size_t k = 2; k <= 6 && k < L - 1; ++k) {
+                sub_types[w.substr(L - k)]++;
+            }
+            for (size_t k = 2; k <= 5 && k < L - 1; ++k) {
+                sub_types[w.substr(0, k)]++;
+            }
+        }
+        std::vector<std::pair<uint32_t, std::string>> subs;
+        subs.reserve(sub_types.size());
+        for (const auto& kv : sub_types) {
+            if (kv.second >= 25) subs.push_back({kv.second, kv.first});
+        }
+        std::sort(subs.begin(), subs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        size_t take_sub = std::min<size_t>(subs.size(), 20000);
+        size_t added_sub = 0;
+        for (size_t i = 0; i < take_sub; ++i) {
+            if (final_set.insert(subs[i].second).second) added_sub++;
+        }
+        std::cout << "[NATIVE-SUBWORDS] harvested " << added_sub << " productive morphological subwords (from " << subs.size() << " >=25-word affixes)\n" << std::flush;
     }
 
     // Helper to split " w1 w2 ..." into words
@@ -433,11 +557,12 @@ int main(int argc, char** argv) {
     std::vector<CompRec> c2_ok, c3_ok, c4_ok;
     const double N_W = std::max<double>((double)tot_words, 1.0);
 
-    // 2-Word High-PMI Compounds: STRICT cross-domain (nd >= 2), widened band for rich STEM/knowledge concepts!
+    // 2-Word High-PMI Compounds: STRICT cross-domain (nd >= min_comp_ndom), widened band for rich concepts!
+    const int min_nd3 = (min_comp_ndom <= 1) ? 1 : 3;
     for (const auto& kv : comp2_map) {
         const auto& st = kv.second;
         int nd = popcount8(st.dom_mask);
-        if (st.cnt < 200 || nd < 2 || st.chunks < 20) continue;
+        if (st.cnt < 200 || nd < min_comp_ndom || st.chunks < 20) continue;
         auto ws = split_sp(kv.first);
         if (ws.size() != 2) continue;
         auto i0 = word_uni.find(ws[0]), i1 = word_uni.find(ws[1]);
@@ -449,11 +574,11 @@ int main(int argc, char** argv) {
             c2_ok.push_back({c12 * pmi * (double)nd, pmi, stick, st.cnt, nd, st.chunks, kv.first});
         }
     }
-    // 3-Word High-PMI Compounds: STRICT nd >= 3 + BOTH ends tightly bound!
+    // 3-Word High-PMI Compounds: STRICT nd >= min_nd3 + BOTH ends tightly bound!
     for (const auto& kv : comp3_map) {
         const auto& st = kv.second;
         int nd = popcount8(st.dom_mask);
-        if (st.cnt < 120 || nd < 3 || st.chunks < 15) continue;
+        if (st.cnt < 120 || nd < min_nd3 || st.chunks < 15) continue;
         auto ws = split_sp(kv.first);
         if (ws.size() != 3) continue;
         auto i0 = word_uni.find(ws[0]), i1 = word_uni.find(ws[1]), i2 = word_uni.find(ws[2]);
@@ -469,11 +594,11 @@ int main(int argc, char** argv) {
             c3_ok.push_back({(double)st.cnt * pmi3 * (double)nd, pmi3, std::min(stick_l, stick_r), st.cnt, nd, st.chunks, kv.first});
         }
     }
-    // 4-Word High-PMI Compounds: STRICT nd >= 3 + BOTH 3-word ends bound!
+    // 4-Word High-PMI Compounds: STRICT nd >= min_nd3 + BOTH 3-word ends bound!
     for (const auto& kv : comp4_map) {
         const auto& st = kv.second;
         int nd = popcount8(st.dom_mask);
-        if (st.cnt < 100 || nd < 3 || st.chunks < 12) continue;
+        if (st.cnt < 100 || nd < min_nd3 || st.chunks < 12) continue;
         auto ws = split_sp(kv.first);
         if (ws.size() != 4) continue;
         double p_prod = 1.0; bool ok = true;

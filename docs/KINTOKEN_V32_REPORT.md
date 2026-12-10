@@ -1,0 +1,98 @@
+# KinToken v3.2 (`128K → 8K`): Why It Works, How to Reproduce It, and Full Benchmark Results
+
+> **Headline Result:** On an exact **`1.00 GB`** 5-domain STEM pre-training showdown (`math`, `arxiv`, `code`, `reasoning`, `english`; identical 12-layer MoE + Muon + Engram v3 + Super-MTP-2 + InDocCopy backbone, exact `10,000,000`-byte lossless dev set), **`KinToken v3.2 (128K → 8K)`** achieves **`0.97774 bpb`** — sweeping **`In-Domain 32K BPE` (`0.99767 bpb`)** on **5 out of 5 domains** by **`-0.01993 bpb`**, with **4× smaller output softmax (`8,192` vs `32,768`)**, **21% fewer active parameters (`87.7M` vs `111.0M`)**, **`1.7 GB` less VRAM (`9.04 GB` vs `10.7 GB`)**, and **33 minutes faster training (`261 min` vs `294 min`)**.
+
+---
+
+## 1. Why `KinToken v3.2 (128K → 8K)` Beats `32K BPE`
+
+Traditional tokenizers optimize raw compression (`B/tok`) while ignoring how neural language models actually learn. Through controlled GPU ablations and exact per-token BPB residual autopsies (`scripts/autopsy_bpb_residual.py`), we established **The 3 Pillars of KinToken Tokenization** ([TOKENIZER_PRINCIPLES.md](TOKENIZER_PRINCIPLES.md)):
+
+1. **Pillar 1 — Parsing Stability (Most Important):**
+   If the same substring receives different `(token_id, byte_offset)` depending on what precedes it (e.g., `" neural network"` vs `"the neural"` + `" network"`, or `api` vs ` api`), the LLM must re-learn the same context multiple times. Measured via exact **Suffix-Array Neighbor Stability** (`scripts/eval_suffix_stability.py`, `LCP ≥ 12` and Hard `DiffLeft`), **`KinToken v3.2`** beats `32K BPE` on **5/5 domains** (`88.03%` vs `87.03%` `LCP ≥ 12`; `67.82%` vs `62.98%` Hard `DiffLeft`; **`72.88%`** vs `62.92%` on `reasoning`, **`+9.96%`**!).
+2. **Pillar 2 — Structural & Semantic Boundary Alignment:**
+   - **Zero cross-boundary Franken-tokens** (`\s`+`ection{`, `-x^{`, trailing-space thieves `, `).
+   - **Universal leading-space attachment** (`" ("`, `" ="`, `" 0".." 9"`, `" \\frac"`).
+   - **Unified Option-B 6-Mode Factorized Surface Orthography `(canonical_id, ortho_mode)`:** Every clean word (`" word"`, `" Word"`, `"word"`, `"Word"`, `" WORD"`, `"WORD"`) maps to ONE canonical ID (`LATIN_FULL`, `mode ∈ 0..5`) — including bare words after `{ ( [ . / _` and before `. ( [ : = } /` (`api`, `/api/`, `api.`, `(born)` all share ONE token ID, ONE concept, and ONE `InDocCopy` entry!).
+   - **Clean `camelCase` / `PascalCase` / `snake_case` Ortho-Routing:** Identifiers split at case transitions (`[a-z][A-Z]`, `[A-Z]+[A-Z][a-z]` preserving `APIs`/`URLs`/`PRs`) and `_` so every piece shares its semantic concept with prose (`TensorFlow` → `(' tensor', m=1) + (' flow', m=3)`, `applyShiftStrategy` → `(' apply', m=0) + (' shift', m=3) + (' strategy', m=3)`, `iOS` → `(' i', m=0) + (' os', m=5)`).
+   - **Atomic Even + Odd Code Indentation:** Because the next word steals 1 leading space (`" let"`), 4/8/12/16-space code indentation becomes odd runs (`"\n   "`, `"\n       "`, `"\n           "`, `"\n               "`). Explicitly EM-protecting `\n` + `1..16` spaces and `\n\n` + `1..8` spaces keeps every indented line as 1 atomic token.
+   - **Strict Single-Digit Arithmetic (`0..9`, `" 0".." 9"`):** Preserves exact digit-level math generalization while still beating `32K BPE` on `math` (`0.9418` vs `0.9604 bpb`) and `code` (`3.951` vs `3.842 B/tok`).
+   - **Cross-Domain High-PMI 2-, 3-, and 4-Word Compounds:** Only genuine non-stopword semantic entities discovered over `≥ 15 GB` (`' neural network'`, `' square root'`, `' partial differential equations'`, `' fundamental theorem of calculus'`). Never arbitrary stopword bigrams (`" of the"`).
+   - **Script-Pure Universal UTF-8 Handling:** Atomic symbols/punctuation (`—`, `→`, `≤`, `≥`, `，`, `。`), intact Latin-extended accented words (`perché`, `città`, `Schrödinger`), intact Arabic/Persian words (including ZWNJ `\u200c`), and contiguous CJK runs (1–4 char words).
+3. **Pillar 3 — Uniform Information Density & `128K → 8K` Sweet Spot:**
+   - Monolingual Zipf analysis proved `V = 131,072` (`128K`) covers `99.67%` of all occurrences (`99.987%` active in 3 GB, `0` zero-train dev tokens).
+   - Controlled `1.00 GB` ablation (`v3.1 128K→8K` vs `128K→16K`) proved **`C = 8,192` Core Concepts has virtually zero saturation** (`+0.00207 bpb` delta vs `16K`), making **`128K → 8K`** an extraordinary efficiency sweet spot for both local laptops and `4× H200` scaling.
+
+### Why `v3.2` Jumped `-0.03935 bpb` Over `v3.1` (`1.01709 → 0.97774 bpb`)
+Our forensic per-doc / per-token residual autopsy (`scripts/autopsy_bpb_residual.py`) exposed four concrete bugs in `v3.1` — fixing all four delivered an immediate **`-0.03935 bpb`** leap (`-0.0838 bpb` on `code` alone!):
+1. **Train/Dev `boundary_pure` Parity Bug:** `build_sci_orthofactor.cpp` line 765 had omitted `, boundary_pure` when encoding `train3gb_toks.u32` (now a mandatory non-default parameter).
+2. **13,883 Redundant Bare-Twin Tokens (`6.49%` of code hits):** Removing `after_brace`/`is_code_lhs` exclusions collapsed bare words (`api`, `measure`, `born`, `disambiguation`, `badges`) onto their canonical `' word'` (`mode=2`) IDs.
+3. **camelCase/PascalCase Acronym Shattering (`+9,706` extra 1B capitals in code):** Case-transition ortho-routing reduced `doc#1397` (`TensorFlow Lite iOS`) from `2,450 → 2,045` tokens (shorter than `32K BPE`'s `2,113`).
+4. **Off-by-One Indentation Splits (`4,660` broken `\n + spaces` pairs):** EM-protecting odd+even `\n + 1..16 spaces` plus `://`, `..`, `__`, repeat rules, and UTF-8 symbols eliminated the cold-start chunk penalties on Rust/JS code-reasoning docs.
+
+---
+
+## 2. How to Reproduce the Entire `128K → 8K` Pipeline (One Command)
+
+Everything is self-contained in **`scripts/build_kintoken_v32.py`** (cross-platform: auto-compiles the 3 C++20 OpenMP engines with `g++` on Linux or MSVC `cl` on Windows, runs 15 GB discovery with native zero-dependency morphological subwords, runs 5-stage `--boundary-pure` EM + `100.000%` lossless dev verification, runs the Pillar-1 Suffix-Array Stability Gate, streams co-occurrence, and builds the winning type- & script-pure `8K` Core Concept cut `cut_winner.pt`).
+
+### Reproduce on 5-Domain STEM (`math, arxiv, code, reasoning, english`)
+```bash
+python -u scripts/build_kintoken_v32.py \
+  --lang-root /data/sci_64gb_v1/languages \
+  --win-dir   /data/sci_64gb_v1/windows \
+  --out-dir   /data/showdown/sci_v32_128k \
+  --domains   math,arxiv,code,reasoning,english \
+  --vocab-size 131072 --concepts 8192 \
+  --discover-gb-per-dom 3.0 --cooc-gb-per-dom 5.0 \
+  --min-comp-ndom 2
+```
+
+### Reproduce on 5-Language TokSuite (`fw_edu, ita_Latn, tur_Latn, fas_Arab, cmn_Hani`)
+```bash
+python -u scripts/build_kintoken_v32.py \
+  --lang-root /data/toksuite/learning-64gb-v1/languages \
+  --win-dir   /data/toksuite/windows \
+  --out-dir   /data/showdown/toksuite_v32_128k \
+  --domains   fw_edu,ita_Latn,tur_Latn,fas_Arab,cmn_Hani \
+  --vocab-size 131072 --concepts 8192 \
+  --discover-gb-per-dom 3.0 --cooc-gb-per-dom 3.0 \
+  --min-comp-ndom 1 --n-sing 4000 --sweep-nsing 3000,4000,4500,5500
+```
+
+At completion, `build_kintoken_v32.py` prints the exact byte-matched `model/ward_cluster_lm.py` command (auto-computing `375 MB` and `1.00 GB` step counts from actual `train_B/tok`).
+
+---
+
+## 3. Verified Benchmark Results
+
+### A. Full `1.00 GB` 5-Domain STEM Showdown (Exact `10.00 MB` Lossless Dev, Identical Backbone)
+
+| Model | Active Params | Softmax `C` | VRAM / Time | `375 MB` | `750 MB` | **`1.00 GB`** | `math` | `arxiv` | `code` | `reasoning` | `english` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`KinToken v3.2 (128K→8K)`** | **`87.7M`** | **`8,192`** | **`9.04G / 261m`** | **`1.09645`** | **`1.00318`** | **`0.97774`** | **`0.9418`** | **`0.9717`** | **`1.1072`** | **`0.7574`** | **`1.1106`** |
+| `In-Domain 32K BPE` | `111.0M` | `32,768` | `10.7G / 294m` | `1.13297` | `1.02561` | `0.99767` | `0.9604` | `0.9887` | `1.1353` | `0.7667` | `1.1373` |
+| `KinToken v3.1 (128K→16K)` | `98.2M` | `16,384` | `9.68G / 274m` | `1.13337` | `1.04128` | `1.01502` | `0.9643` | `1.0017` | `1.1899` | `0.7941` | `1.1250` |
+| `KinToken v3.1 (128K→8K)` | `87.7M` | `8,192` | `9.04G / 262m` | `1.13287` | `1.04304` | `1.01709` | `0.9657` | `1.0042` | `1.1909` | `0.7954` | `1.1293` |
+| `KinToken v1 (448K→64K)` | `184.4M` | `65,536` | `11.0G / 341m` | `1.17068` | `1.06896` | `1.04376` | `1.0026` | `1.0510` | `1.1677` | `0.8437` | `1.1538` |
+
+- **Exact `1.00 GB` Lossless Decomposition (`kintoken_sci_v32_128k_8k_1gb.json`):** `concept = 0.91441` + `leaf = 0.04935` + `ortho = 0.01398` = **`0.97774 bpb`** (CPU `fp32` zero-leak `≤ 1.91e-6`, probability normalization `≤ 4.8e-7`).
+- **8K Cut Quality (`25.5 GB` Co-Occ, `PPMI-SVD`, `n_sing = 2,000`):** `O1_TOTAL = 2.24299 bpb`, `med_cos = 0.8689`, `sing_mass = 83.86%`, `0` zero-train dev tokens, `99.987%` active vocab in 3 GB.
+
+### B. Pillar-1 Suffix-Array Stability & Compression (`sci_v32_128k` vs `BPE-32K`)
+
+| Domain | `BPE-32K` `LCP≥12` | **`v3.2` `LCP≥12`** | `BPE-32K` `DiffLeft` | **`v3.2` `DiffLeft`** | `BPE-32K` `B/tok` | **`v3.2` `B/tok`** |
+|---|---:|---:|---:|---:|---:|---:|
+| `math` | `90.44%` | **`91.49%`** | `63.76%` | **`68.23%`** | `3.499` | `3.484` *(1-dig)* |
+| `arxiv` | `85.76%` | **`85.82%`** | `61.26%` | **`65.09%`** | `3.545` | **`3.576`** |
+| `code` | `85.81%` | **`87.29%`** | `62.41%` | **`65.69%`** | `3.842` | **`3.951` (+2.8%)** |
+| `reasoning` | `88.78%` | **`91.00%`** | `62.92%` | **`72.88%` (+9.96%)** | `3.559` | `3.511` *(1-dig)* |
+| `english` | `84.36%` | **`84.57%`** | `64.57%` | **`67.20%`** | `4.075` | **`4.362` (+7.0%)** |
+| **OVERALL** | `87.03%` | **`88.03%` (5/5)** | `62.98%` | **`67.82%` (5/5)** | `3.691` | **`3.749` (`3.797` tr)** |
+
+### C. Cross-Corpus Generality Proof (5-Language `TokSuite`: `fw_edu, ita_Latn, tur_Latn, fas_Arab, cmn_Hani`)
+Running the exact same `scripts/build_kintoken_v32.py` driver from scratch (zero external Bre-Pair seed) on `TokSuite` produces:
+- **`100.000%` byte-exact lossless dev roundtrip** (`10,003,047 / 10,003,047` bytes) in `23.5 min` total on CPU.
+- **`4.627 B/tok` dev / `4.622 B/tok` train** (`+15.7%` higher compression than `32K BPE`'s `4.00 B/tok`, `99.94%` active vocab in 3 GB).
+- **Script-pure `C = 8,192` Core Concept cut (`maxK = 64`):** `O1_TOTAL = 2.33627 bpb`, `med_cos = 0.9276`, zero cross-script contamination (e.g., Italian months `[' marzo', ' maggio', ' gennaio', ' settembre', ' giugno', ' dicembre', ' luglio']`, Turkish discourse phrases `[' bununla birlikte', ' bunun nedeni', ' kural olarak', ...]`, English concepts `[' public health', ' human rights', ' sustainable development', ...]`).
+- *(Live `375 MB` Ubuntu GPU TokSuite benchmark vs `32K BPE` `1.30897 bpb` and `KinToken v1.0` `1.29616 bpb` is being added next.)*
